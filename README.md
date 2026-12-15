@@ -122,7 +122,9 @@ in-memory RAG and video task caches. Video tasks do not survive a backend restar
 ```
 
 The backend tests mock model calls, including video submission, and run with a
-placeholder API key, so they never use real quota.
+placeholder API key, so they never use real quota. GitHub Actions runs the same
+checks on a clean Windows machine for every push and pull request
+(`.github/workflows/ci.yml`).
 
 The stage two browser fixture at `/tests/chat-stage-two.html` (Vite development
 server only) uses simulated model output to check rendering, reload recovery and

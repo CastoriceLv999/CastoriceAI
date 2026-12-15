@@ -1,0 +1,46 @@
+# Runs the same offline checks as scripts\test.ps1 on a clean Windows machine.
+# No secrets are used: the backend tests mock every model call.
+name: CI
+
+on:
+  push:
+    branches: [main, beta-1.0]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Tests (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - id: python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+          cache: pip
+          cache-dependency-path: castorice_backend/requirements-lock.txt
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '26'
+          cache: npm
+          cache-dependency-path: castorice_vue/package-lock.json
+
+      # Windows PowerShell 5.1, the same shell the scripts are used with locally.
+      - name: Install dependencies
+        shell: powershell
+        run: .\scripts\setup.ps1 -SkipDesktop -Python '${{ steps.python.outputs.python-path }}'
+
+      - name: Run tests and build the frontend
+        shell: powershell
+        run: .\scripts\test.ps1 -Build
