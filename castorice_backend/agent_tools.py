@@ -6,6 +6,8 @@ import mimetypes
 from fastapi import HTTPException
 from openai import AsyncOpenAI
 
+from identity import AGENT_INSTRUCTIONS
+
 
 TOOL_MAP = {
     'search': ['web_search'],
@@ -50,7 +52,7 @@ async def agent_events(req, messages, tools, *, api_key, base_url, model):
         try:
             stream = await client.responses.create(
                 model=model, input=messages, tools=tools, stream=True,
-                instructions='你是遐蝶。根据用户需求使用工具，只有实际工具返回后才能声称已执行。使用用户的语言回答。',
+                instructions=AGENT_INSTRUCTIONS,
                 extra_body={'enable_thinking': req.thinking or any(t['type'] == 'code_interpreter' for t in tools)},
             )
             async with stream:

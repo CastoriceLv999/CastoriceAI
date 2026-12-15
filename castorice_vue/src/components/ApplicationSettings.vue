@@ -38,7 +38,7 @@
                 <AvatarPicker v-model="draft.appearance.user_avatar" fallback="/avatars/dania.png" label="你的头像" @busy-change="busy=$event" :shape="draft.appearance.avatar_shape" />
                 <AvatarPicker v-model="draft.appearance.assistant_avatar" fallback="/avatars/Castorice.gif" label="助手头像" @busy-change="busy=$event" :shape="draft.appearance.avatar_shape" />
                 <p>支持 PNG、JPG/JPEG、WebP、GIF，最多 10 MB。静态头像可裁剪，动画保留原文件。保存设置后生效。</p>
-                <label>角色设定<textarea v-model="draft.appearance.system_prompt" rows="6" maxlength="8000" placeholder="留空使用默认遐蝶角色设定" /></label><p>用于聊天与文档回答；显示名称本身不会改变模型角色。</p><button @click="draft.appearance.system_prompt=''">恢复默认角色设定</button>
+                <label>角色设定<textarea v-model="draft.appearance.system_prompt" rows="6" maxlength="8000" placeholder="留空使用默认设定：遐蝶（Castorice），中立客观地回答" /></label><p>用于聊天与文档回答；显示名称本身不会改变模型角色。</p><button @click="draft.appearance.system_prompt=''">恢复默认角色设定</button>
               </template>
               <template v-if="tab==='appearance'">
                 <h3>背景与外观</h3><label>背景模式<select v-model="draft.appearance.background_mode"><option value="default">默认视频</option><option value="video">自定义视频</option><option value="image">自定义图片</option><option value="color">纯色</option><option value="gradient">渐变</option></select></label>

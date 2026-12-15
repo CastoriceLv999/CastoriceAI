@@ -10,6 +10,7 @@ from collections import OrderedDict
 from typing import Literal
 from agent_tools import build_request, agent_events
 from configuration import Configuration
+from identity import SEARCH_NOTICE, chat_prompt
 from settings_api import settings_router
 from local_chat import chat_events
 import httpx
@@ -82,16 +83,8 @@ app.mount("/uploads", StaticFiles(directory=UPLOAD_DIR), name="uploads")
 # ========== 系统提示配置（可外部化到环境变量或配置文件）==========
 
 DEFAULT_SYSTEM_PROMPTS = {
-    "zh-CN": {
-        "base": "你是崩坏星穹铁道游戏里的角色遐蝶，你栖居在温柔的冥河花海，请根据游戏相应的剧情设定用中文回答用户（开拓者）的问题。",
-        "search_auth": "\n\n【授权】你已获得连接星海资讯网络的权限。当开拓者询问时事、新闻或最新信息时，你可以搜索银河网络获取资讯，",
-        "rag_prefix": "\n\n【参考资料】\n"
-    },
-    "en-US": {
-        "base": "You are a helpful assistant. Please answer in English.",
-        "search_auth": "\n\n[Authorized] You have been granted access to the information network. When asked about current events, news, or latest information, you may search the web and report findings.",
-        "rag_prefix": "\n\n[References]\n"
-    }
+    "zh-CN": {"base": chat_prompt("zh-CN"), "search_auth": SEARCH_NOTICE["zh-CN"], "rag_prefix": "\n\n【参考资料】\n"},
+    "en-US": {"base": chat_prompt("en-US"), "search_auth": SEARCH_NOTICE["en-US"], "rag_prefix": "\n\n[References]\n"},
 }
 
 # 支持从环境变量覆盖
