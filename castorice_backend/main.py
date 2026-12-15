@@ -1,10 +1,10 @@
 from fastapi import FastAPI, UploadFile, File, HTTPException
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 import os, json, shutil, uuid, asyncio
 from pathlib import Path
+from urllib.parse import urlsplit
 from dotenv import load_dotenv
 from collections import OrderedDict
 from typing import Literal
@@ -46,11 +46,34 @@ configuration = Configuration(DATA_DIR)
 SETTINGS_ASSETS = DATA_DIR / 'settings-assets'
 SETTINGS_ASSETS.mkdir(exist_ok=True)
 app.mount('/settings-assets', StaticFiles(directory=SETTINGS_ASSETS), name='settings-assets')
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"], allow_credentials=True,
-    allow_methods=["*"], allow_headers=["*"],
-)
+
+# ========== 本机访问限制 ==========
+# The UI always reaches this API from the same origin (desktop proxy, Vite dev proxy), so no CORS is
+# needed. Requests that carry a browser Origin from anywhere else are refused, so websites the user
+# visits cannot spend the API key or change settings. Add origins via CASTORICE_ALLOWED_ORIGINS.
+LOOPBACK_HOSTS = {'127.0.0.1', 'localhost', '::1'}
+ALLOWED_ORIGINS = {'http://127.0.0.1:18573', 'http://localhost:5173', 'http://127.0.0.1:5173'} | {
+    origin.strip().rstrip('/') for origin in os.getenv('CASTORICE_ALLOWED_ORIGINS', '').split(',') if origin.strip()}
+UNTRUSTED_CONTENT_PATHS = ('/uploads/', '/settings-assets/')
+
+def origin_allowed(origin: str, host: str) -> bool:
+    if origin in ALLOWED_ORIGINS:
+        return True
+    parsed = urlsplit(origin)
+    # Same origin is trusted only on a loopback host, which also rejects DNS-rebinding hostnames.
+    return parsed.scheme == 'http' and parsed.netloc == host and parsed.hostname in LOOPBACK_HOSTS
+
+@app.middleware('http')
+async def local_origin_only(request, call_next):
+    origin = request.headers.get('origin')
+    if origin and not origin_allowed(origin, request.headers.get('host', '')):
+        return JSONResponse({'detail': '仅允许从本机应用访问'}, status_code=403)
+    response = await call_next(request)
+    if request.url.path.startswith(UNTRUSTED_CONTENT_PATHS):
+        # Uploaded files may be HTML/SVG; never let them run as pages on the app's origin.
+        response.headers['Content-Security-Policy'] = 'sandbox'
+        response.headers['X-Content-Type-Options'] = 'nosniff'
+    return response
 
 UPLOAD_DIR = DATA_DIR / "uploads"
 UPLOAD_DIR.mkdir(exist_ok=True)
