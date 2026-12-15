@@ -40,16 +40,26 @@ These local saves are not cross-device backups.
 
 ## Run on Windows
 
-From the repository root, create an environment and install dependencies:
+Requirements: Python 3.13 and Node.js 22.12 or newer. From the repository root,
+install everything into this folder (`.venv` and `node_modules`) with:
 
 ```powershell
-python -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r castorice_backend/requirements.txt
+.\scripts\setup.ps1
 ```
 
-Set `DASHSCOPE_API_KEY` in the environment or `castorice_backend/.env`.
-Once Python and frontend dependencies are installed, start both services from
-the project root:
+Python versions are pinned in `castorice_backend/requirements.txt` and
+`requirements-lock.txt`. If Python is not on PATH, pass it explicitly. To
+download through a local proxy, add `-Proxy`:
+
+```powershell
+.\scripts\setup.ps1 -Python D:\Anaconda\python.exe -Proxy http://127.0.0.1:7897
+```
+
+`-SkipDesktop` skips Electron, which is only needed for the desktop window and
+the installer. The script can be run again at any time to bring packages up to date.
+
+Set `DASHSCOPE_API_KEY` in the environment, in `castorice_backend/.env`, or in the
+app's settings. Then start both services from the project root:
 
 ```powershell
 .\start-dev.ps1
@@ -66,17 +76,17 @@ cd castorice_backend
 ..\.venv\Scripts\python.exe -m uvicorn main:app --host 127.0.0.1 --port 8000
 ```
 
-For this machine's verification environment, substitute `.check-venv` for `.venv`.
 In another terminal:
 
 ```powershell
 cd castorice_vue
-npm ci
 npm run dev
 ```
 
 Open http://localhost:5173. Tesseract with `chi_sim` and `eng` language packs
-must be available on PATH for local OCR. This machine already has both.
+must be available on PATH for local OCR; `setup.ps1` warns when it is missing.
+
+To build the Windows installer into `desktop-release\`, run `.\desktop\build.ps1`.
 
 ## Models
 
@@ -107,14 +117,12 @@ in-memory RAG and video task caches. Video tasks do not survive a backend restar
 ## Checks
 
 ```powershell
-cd castorice_backend
-..\.check-venv\Scripts\python.exe -m unittest test_regressions -v
-cd ../castorice_vue
-npm test
-npm run build
+.\scripts\test.ps1          # backend, frontend and desktop shell tests
+.\scripts\test.ps1 -Build   # also the production frontend build
 ```
 
-The backend regression suite mocks model calls, including video submission.
+The backend tests mock model calls, including video submission, and run with a
+placeholder API key, so they never use real quota.
 
 The stage two browser fixture at `/tests/chat-stage-two.html` (Vite development
 server only) uses simulated model output to check rendering, reload recovery and

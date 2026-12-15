@@ -22,13 +22,9 @@ function Test-Frontend {
 $backendProcess = $null
 $frontendProcess = $null
 if (-not (Test-Backend)) {
-    $pythonPath = $null
-    foreach ($environment in @('.venv', '.check-venv')) {
-        $candidate = Join-Path $projectRoot "$environment\Scripts\python.exe"
-        if (Test-Path -LiteralPath $candidate) { $pythonPath = $candidate; break }
-    }
-    if (-not $pythonPath) {
-        throw 'Create a Python environment and install castorice_backend/requirements.txt first. See README.md.'
+    $pythonPath = Join-Path $projectRoot '.venv\Scripts\python.exe'
+    if (-not (Test-Path -LiteralPath $pythonPath)) {
+        throw 'The .venv folder is missing. Run scripts\setup.ps1 first. See README.md.'
     }
     $backendProcess = Start-Process -FilePath $pythonPath `
         -ArgumentList @('-m', 'uvicorn', 'main:app', '--host', '127.0.0.1', '--port', '8000') `
@@ -39,7 +35,7 @@ if (-not (Test-Backend)) {
 
 if (-not (Test-Frontend)) {
     $vitePath = Join-Path $frontendRoot 'node_modules\vite\bin\vite.js'
-    if (-not (Test-Path -LiteralPath $vitePath)) { throw 'Run npm ci in castorice_vue first.' }
+    if (-not (Test-Path -LiteralPath $vitePath)) { throw 'Frontend packages are missing. Run scripts\setup.ps1 first.' }
     $nodePath = (Get-Command node.exe -ErrorAction Stop).Source
     $frontendProcess = Start-Process -FilePath $nodePath `
         -ArgumentList @(('"{0}"' -f $vitePath), '--host', '127.0.0.1', '--port', '5173', '--strictPort') `

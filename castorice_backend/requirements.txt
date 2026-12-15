@@ -1,20 +1,24 @@
-fastapi
-uvicorn
-python-multipart
-pydantic
-openai
-python-dotenv
-numpy
-rank-bm25
-jieba
-PyPDF2
-python-docx
-pandas
-openpyxl
-pdfplumber
-pytesseract
-Pillow
-opencv-python
-dashscope>=1.27.7
-httpx
-xlrd
+# Runtime packages for the Castorice backend (Python 3.13).
+# Direct dependencies only, pinned to versions that pass the backend tests.
+# requirements-lock.txt pins everything else; scripts/setup.ps1 applies both.
+fastapi==0.136.3
+uvicorn==0.48.0
+python-multipart==0.0.32
+pydantic==2.12.4
+openai==2.38.0
+python-dotenv==1.1.0
+httpx==0.28.1
+dashscope==1.27.7
+numpy==2.4.4
+rank-bm25==0.2.2
+jieba==0.42.1
+PyPDF2==3.0.1
+pdfplumber==0.11.10
+python-docx==1.2.0
+pandas==2.3.3
+openpyxl==3.1.5
+xlrd==2.0.2
+pytesseract==0.3.13
+Pillow==13.0.0
+# Optional OCR pre-processing (main.py imports cv2 if present). Headless build: no GUI libraries.
+opencv-python-headless==5.1.0.95
