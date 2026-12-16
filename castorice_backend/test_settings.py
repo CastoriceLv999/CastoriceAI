@@ -84,6 +84,22 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual(response.status_code,200)
         self.assertEqual((self.assets / response.json()['url'].split('/')[-1]).read_bytes(),animated.getvalue())
 
+    def test_cost_caps_default_validate_and_persist(self):
+        data = self.config.public()
+        self.assertEqual(data['budget'], {'turn_cost_cap': 10.0, 'daily_cost_cap': 50.0})
+        for bad in (-1, 'ten', True, float('inf'), 100_001):
+            invalid = self.config.public()
+            invalid['budget']['daily_cost_cap'] = bad
+            with self.assertRaises(HTTPException):
+                self.config.save(invalid)
+        data['budget'] = {'turn_cost_cap': 2.5, 'daily_cost_cap': 0, 'unknown': 1}
+        saved = self.config.save(data)
+        self.assertEqual(saved['budget'], {'turn_cost_cap': 2.5, 'daily_cost_cap': 0.0})
+        self.assertEqual(Configuration(self.root).public()['budget'], {'turn_cost_cap': 2.5, 'daily_cost_cap': 0.0})
+        older = Configuration(self.root).public()
+        del older['budget']  # A client that does not know the caps keeps them.
+        self.assertEqual(self.config.save(older)['budget']['turn_cost_cap'], 2.5)
+
     def test_invalid_appearance_does_not_overwrite_config(self):
         data=self.config.public()
         data['appearance']['user_avatar']='https://remote.example/avatar.png'

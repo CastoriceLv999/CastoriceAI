@@ -3,6 +3,7 @@ import base64
 import copy
 import ctypes
 import json
+import math
 import os
 import threading
 import re
@@ -13,6 +14,9 @@ from fastapi import HTTPException
 
 MODULES = ('chat', 'vision', 'document', 'embedding', 'agent', 'search_image', 'image_search', 'image', 'video')
 DEFAULT_MODELS = dict(zip(MODULES, ('qwen3.8-max', 'qwen3.8-max', 'qwen3.8-max', 'text-embedding-v3', 'qwen3.8-max', 'qwen3.8-max', 'qwen3.8-max', 'qwen-image-3.0', 'wan3.0-video-prime')))
+# Agent cost caps in CNY (agent/pricing.py); 0 means no cap.
+DEFAULT_BUDGET = {'turn_cost_cap': 10.0, 'daily_cost_cap': 50.0}
+MAX_BUDGET = 100_000
 
 def protect(value, decrypt=False):
     if not value:
@@ -56,12 +60,14 @@ class Configuration:
             'appearance': {'user_name': '你', 'assistant_name': 'Castorice', 'user_avatar': '', 'assistant_avatar': '', 'avatar_shape': 'circle',
                            'background_mode': 'default', 'background_asset': '', 'background_color': '#100b25', 'background_fit': 'cover', 'background_dim': 0, 'background_blur': 0,
                            'pause_hidden': True, 'reduce_motion': False, 'font_size': 16, 'music_enabled': True, 'music_volume': 0.45,
-                           'send_key': 'enter', 'system_prompt': ''}}
+                           'send_key': 'enter', 'system_prompt': ''},
+            'budget': dict(DEFAULT_BUDGET)}
         if self.path.exists():
             try:
                 loaded = json.loads(self.path.read_text(encoding='utf-8'))
                 self.value.update({key: loaded[key] for key in ('revision', 'connections', 'modules') if key in loaded})
                 self.value['appearance'].update(loaded.get('appearance', {}))
+                self.value['budget'].update({key: value for key, value in loaded.get('budget', {}).items() if key in DEFAULT_BUDGET})
             except (ValueError, OSError):
                 raise RuntimeError('设置文件无法读取，请先备份并检查 settings.json')
 
@@ -143,7 +149,13 @@ class Configuration:
                     raise HTTPException(400, '名称或角色设定过长')
             if not re.fullmatch(r'#[0-9a-fA-F]{6}', appearance['background_color']):
                 raise HTTPException(400, '背景颜色格式无效')
-            candidate = {'revision': self.value['revision'] + 1, 'connections': connections, 'modules': {k: {'connection': modules[k]['connection'], 'model': modules[k]['model'].strip()} for k in MODULES}, 'appearance': appearance}
+            budget = dict(self.value['budget'])
+            budget.update({k: v for k, v in (incoming.get('budget') or {}).items() if k in budget})
+            for key, value in budget.items():
+                if type(value) not in (int, float) or not math.isfinite(value) or not 0 <= value <= MAX_BUDGET:
+                    raise HTTPException(400, f'费用上限须为 0 到 {MAX_BUDGET} 之间的数字（0 表示不限制）')
+            candidate = {'revision': self.value['revision'] + 1, 'connections': connections, 'modules': {k: {'connection': modules[k]['connection'], 'model': modules[k]['model'].strip()} for k in MODULES}, 'appearance': appearance,
+                         'budget': {key: float(value) for key, value in budget.items()}}
             self.path.parent.mkdir(parents=True, exist_ok=True)
             temporary = self.path.with_suffix('.tmp')
             temporary.write_text(json.dumps(candidate, ensure_ascii=False, indent=2), encoding='utf-8')

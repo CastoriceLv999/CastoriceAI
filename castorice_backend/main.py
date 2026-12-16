@@ -2,15 +2,19 @@ from fastapi import FastAPI, UploadFile, File, HTTPException
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
-import os, json, shutil, uuid, asyncio
+import os, json, shutil, uuid, asyncio, atexit
 from pathlib import Path
 from urllib.parse import urlsplit
 from dotenv import load_dotenv
 from collections import OrderedDict
 from typing import Literal
 from agent_tools import build_request, agent_events
+from agent.api import agent_router, conversations_router
+from agent.local_tools import Passage, VideoTask, local_tools
+from agent.tools import BUILTIN_TOOLS, ToolError, ToolRegistry
+from storage import AgentLog, Database
 from configuration import Configuration
-from identity import SEARCH_NOTICE, chat_prompt
+from identity import AGENT_INSTRUCTIONS, SEARCH_NOTICE, chat_prompt
 from settings_api import settings_router
 from local_chat import chat_events
 import httpx
@@ -128,6 +132,10 @@ def save_file_store():
 
 rag_cache = OrderedDict()
 app.include_router(settings_router(configuration, SETTINGS_ASSETS, rag_cache.clear))
+# Agent conversations, steps and background tasks (storage/).
+agent_log = AgentLog(Database(DATA_DIR / 'castorice.db'))
+# Closing the last connection also merges the WAL file back into castorice.db.
+atexit.register(agent_log.database.close)
 EMBEDDING_MODEL = "text-embedding-v3"
 EMBEDDING_DIM = 1024
 EMBEDDING_BATCH_SIZE = 25
@@ -458,16 +466,17 @@ def build_rag_for_file(fid: str):
         print(f"[自动释放内存] 移除文件: {removed[0]}")
     return rag
 
-def retrieve(query: str, fids: list[str], top_k: int = 4):
-    rag_list = [build_rag_for_file(fid) for fid in fids if fid in file_store]
-    rag_list = [r for r in rag_list if r and r["chunks"]]
-    if not rag_list:
+def retrieve_passages(query: str, fids: list[str], top_k: int = 4):
+    """Hybrid retrieval: dense and BM25 rankings merged by reciprocal rank fusion (k = 60)."""
+    indexes = [(fid, build_rag_for_file(fid)) for fid in fids if fid in file_store]
+    indexes = [(fid, rag) for fid, rag in indexes if rag and rag["chunks"]]
+    if not indexes:
         return []
     q_vec = get_embeddings([query])[0]
     q_tokens = list(jieba.cut_for_search(query))
     k = 60
     all_results = []
-    for rag in rag_list:
+    for fid, rag in indexes:
         chunks, vecs, bm25 = rag["chunks"], rag["vecs"], rag["bm25"]
         dense = cosine_similarity(q_vec, vecs)
         sparse = bm25.get_scores(q_tokens)
@@ -477,9 +486,12 @@ def retrieve(query: str, fids: list[str], top_k: int = 4):
         sparse_rank = {idx: r for r, idx in enumerate(sparse_order)}
         for i in range(len(chunks)):
             score = 1.0 / (k + dense_rank[i] + 1) + 1.0 / (k + sparse_rank[i] + 1)
-            all_results.append((score, rag["fname"], chunks[i]))
-    all_results.sort(key=lambda x: x[0], reverse=True)
-    return [(s, fn, ch) for s, fn, ch in all_results[:top_k]]
+            all_results.append({"score": score, "fid": fid, "fname": rag["fname"], "chunk": chunks[i]})
+    all_results.sort(key=lambda x: x["score"], reverse=True)
+    return all_results[:top_k]
+
+def retrieve(query: str, fids: list[str], top_k: int = 4):
+    return [(hit["score"], hit["fname"], hit["chunk"]) for hit in retrieve_passages(query, fids, top_k)]
 
 # ==================== 请求结构 ====================
 class ChatRequest(BaseModel):
@@ -1048,6 +1060,102 @@ async def agent_stream(req: AgentRequest):
             yield sse(event)
         yield "data: [DONE]\n\n"
     return StreamingResponse(generate(), media_type="text/event-stream")
+
+# ==================== Agent engine (agent/), event protocol v1 ====================
+async def save_generated_image(url: str) -> str:
+    """Generated image links expire after 24 hours, so the agent keeps a copy under /uploads."""
+    try:
+        async with httpx.AsyncClient(timeout=60, follow_redirects=True) as client:
+            response = await client.get(url)
+            response.raise_for_status()
+    except httpx.HTTPError as exc:
+        print(f"[Image Save Error] {type(exc).__name__}: {exc}")
+        return url
+    media_type = response.headers.get("content-type", "").split(";")[0].strip()
+    ext = {"image/png": ".png", "image/jpeg": ".jpg", "image/webp": ".webp"}.get(media_type) or Path(urlsplit(url).path).suffix.lower()
+    if ext not in (".png", ".jpg", ".jpeg", ".webp"):
+        ext = ".png"
+    name = f"image_{uuid.uuid4().hex}{ext}"
+    await asyncio.to_thread((UPLOAD_DIR / name).write_bytes, response.content)
+    return f"/uploads/{name}"
+
+
+def _dashscope_failure(response) -> str | None:
+    if _safe_getattr(response, 'status_code', 200) == 200:
+        return None
+    return f"DashScope {_safe_getattr(response, 'code', 'error')}: {_safe_getattr(response, 'message', '')}".strip()
+
+
+def _media_route(module: str):
+    route = configuration.runtime(module)
+    if not route['api_key']:
+        raise ToolError('未配置百炼 API Key，请在设置中填写')
+    return route
+
+
+class AgentServices:
+    """The agent's local tools (agent/local_tools.py) run on these functions of this module."""
+
+    def model(self, module):
+        return configuration.value['modules'][module]['model']
+
+    async def search_documents(self, query, file_ids, top_k):
+        hits = await asyncio.to_thread(retrieve_passages, query, list(file_ids), top_k)
+        return [Passage(file_id=hit["fid"], filename=hit["fname"], text=hit["chunk"], score=hit["score"]) for hit in hits]
+
+    async def read_text(self, file_id):
+        return await asyncio.to_thread(ocr_image, file_store[file_id]["path"])
+
+    async def generate_image(self, request, reference_ids):
+        route = _media_route('image')
+        content = [{"image": f"file://{file_store[fid]['path'].resolve()}"} for fid in reference_ids]
+        content.append({"text": request.prompt.strip()})
+        response = await asyncio.to_thread(MultiModalConversation.call, model=route['model'], api_key=route['api_key'],
+                                           messages=[{"role": "user", "content": content}], stream=False, n=request.n,
+                                           watermark=False, negative_prompt=request.negative_prompt or " ",
+                                           prompt_extend=True, size=request.size)
+        failure = _dashscope_failure(response)
+        if failure:
+            raise ToolError(failure)
+        output = _safe_getattr(response, 'output', None)
+        message = output.choices[0].message if output and output.choices else None
+        urls = [item['image'] for item in (message.content if message and isinstance(message.content, list) else [])
+                if isinstance(item, dict) and item.get('image')]
+        return [await save_generated_image(url) for url in urls]
+
+    async def submit_video(self, request, first_frame_id):
+        route = _media_route('video')
+        arguments = {"model": route['model'], "api_key": route['api_key'], "prompt": request.prompt.strip(),
+                     "resolution": request.resolution, "ratio": request.ratio, "duration": request.duration,
+                     "watermark": True, "prompt_extend": True, "audio": request.audio}
+        if first_frame_id:
+            arguments["media"] = [{"type": "first_frame", "url": f"file://{file_store[first_frame_id]['path'].resolve()}"}]
+        response = await asyncio.to_thread(VideoSynthesis.async_call, **arguments)
+        failure = _dashscope_failure(response)
+        task_id = getattr(_safe_getattr(response, 'output', None), 'task_id', None)
+        if failure or not task_id:
+            raise ToolError(failure or '视频服务未返回任务编号')
+        return task_id
+
+    async def video_status(self, task_id):
+        route = _media_route('video')
+        response = await asyncio.to_thread(VideoSynthesis.fetch, task=task_id, api_key=route['api_key'])
+        failure = _dashscope_failure(response)
+        if failure:
+            raise RuntimeError(failure)
+        output = _safe_getattr(response, 'output', None)
+        status = getattr(output, 'task_status', None) or 'PENDING'
+        if status != 'SUCCEEDED':
+            return VideoTask(task_id, status, message=getattr(output, 'message', '') or '')
+        url = getattr(output, 'video_url', None)
+        return VideoTask(task_id, status, uri=await proxy_video_url(url) if url else None)
+
+
+agent_registry = ToolRegistry([*BUILTIN_TOOLS, *local_tools(AgentServices(), tasks=agent_log)])
+# Pydantic AI loads on the first agent turn, not here.
+app.include_router(agent_router(configuration.runtime, file_store, instructions=AGENT_INSTRUCTIONS, registry=agent_registry,
+                                log=agent_log, budget=lambda: configuration.value['budget']))
+app.include_router(conversations_router(agent_log))
 
 if __name__ == "__main__":
     import uvicorn
