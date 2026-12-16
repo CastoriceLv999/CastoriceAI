@@ -17,7 +17,8 @@ function Invoke-Native([string]$File, [string[]]$Arguments, [string]$Failure) {
 Push-Location $root
 try {
     $exclude = @('PyQt5','PyQt6','PySide2','PySide6','torch','tensorflow','matplotlib','scipy','IPython','notebook','pytest','pyarrow','numba','llvmlite','dask','distributed','xarray','bokeh','panel','plotly','altair','sphinx','statsmodels','sklearn','skimage','nbconvert','nbformat','jupyter','botocore','boto3','intake','h5py','tables','sympy','seaborn') | ForEach-Object { '--exclude-module'; $_ }
-    $pyInstallerArguments = @('-m', 'PyInstaller', '--noconfirm', '--onedir', '--name', 'backend', '--distpath', 'desktop-build', '--workpath', 'desktop-build/work', '--paths', 'castorice_backend', '--collect-data', 'jieba') + $exclude + @('desktop/backend_entry.py')
+    # Pydantic AI and several of its dependencies read their own package metadata when imported.
+    $pyInstallerArguments = @('-m', 'PyInstaller', '--noconfirm', '--onedir', '--name', 'backend', '--distpath', 'desktop-build', '--workpath', 'desktop-build/work', '--paths', 'castorice_backend', '--collect-data', 'jieba', '--recursive-copy-metadata', 'pydantic_ai_slim') + $exclude + @('desktop/backend_entry.py')
     Invoke-Native $python $pyInstallerArguments 'Backend build failed'
     $pythonBase = & $python -c 'import sys; print(sys.base_prefix)'
     foreach ($dll in @('libssl-3-x64.dll', 'libcrypto-3-x64.dll')) {

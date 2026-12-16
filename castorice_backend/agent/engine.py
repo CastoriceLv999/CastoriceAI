@@ -1,0 +1,728 @@
+"""One agent turn (ROADMAP section 6.1), run on Pydantic AI (decision D6).
+
+`Turn.events()` runs the loop and yields event protocol v1 events (agent/events.py). The model
+streams text and reasoning, and each tool call becomes a step. The loop repeats until the model
+answers or one of these controls stops it:
+
+- Steps: at most `max_steps` model requests. The last request has no tools and tells the model to
+  answer, so the turn ends with an answer rather than an error.
+- Tool timeout: a function tool still running after `tool_timeout` seconds has failed.
+- Failures: a failed tool's error goes back to the model as the tool's result. If the same tool
+  fails a second time in a row, the turn ends with an `error` event that names the tool and the
+  reason. Built-in tools that DashScope reports as failed count the same way.
+- Budget: the turn stops before a model request once its cost has reached `turn_cost_cap`, or the
+  day's cost has reached `daily_cost_cap`. Token costs count when the model's prices are known
+  (agent/pricing.py); a paid function tool counts its cost estimate once it succeeds, and does not
+  run at all if the estimate exceeds what the caps leave.
+- Cancellation: `cancel()` stops the model stream and pending tools.
+- Steering: `steer(text)` adds a user message to the next model request. If the model has just
+  answered, the message starts one more request. Once no request can follow (the last step is
+  running, or the turn is ending), `steer()` returns False and the message should be sent as a new turn.
+- Approval: a tool whose policy asks first emits `approval.required` and waits for `decide()`.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import re
+import uuid
+from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
+from dataclasses import dataclass, field, replace
+from decimal import Decimal
+from typing import Any, TypeVar
+
+from pydantic import BaseModel, ValidationError
+from pydantic_ai import Agent, CustomEvent, RunContext, Tool
+from pydantic_ai.capabilities import AbstractCapability, NativeTool
+from pydantic_ai.exceptions import (
+    ModelAPIError,
+    ModelHTTPError,
+    ModelRetry,
+    RunCancelled,
+    ToolFailed,
+    UnexpectedModelBehavior,
+    UsageLimitExceeded,
+)
+from pydantic_ai.messages import (
+    BinaryContent,
+    FunctionToolCallEvent,
+    FunctionToolResultEvent,
+    InstructionPart,
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    NativeToolCallPart,
+    NativeToolReturnPart,
+    PartDeltaEvent,
+    PartStartEvent,
+    TextPart,
+    TextPartDelta,
+    ThinkingPart,
+    ThinkingPartDelta,
+    ToolCallPart,
+    ToolReturnPart,
+    UserPromptPart,
+)
+from pydantic_ai.models import Model, ModelRequestContext
+from pydantic_ai.usage import RequestUsage, UsageLimits
+from pydantic_core import to_jsonable_python
+
+from providers.dashscope_responses import DEFAULT_BASE_URL, DashScopeBuiltinTool, DashScopeResponsesModel
+
+from . import events as ev
+from .text import language, text
+from .pricing import ModelPrice, money
+from .tools import Attachment, CostEstimate, Rendered, ToolSpec
+
+logger = logging.getLogger(__name__)
+
+MAX_REASON_LENGTH = 300
+MAX_SUMMARY_ARGUMENTS = 500
+
+
+@dataclass(frozen=True)
+class TurnLimits:
+    max_steps: int = 8
+    tool_timeout: float = 60.0
+    max_consecutive_failures: int = 2
+    approval_timeout: float = 600.0
+    turn_cost_cap: Decimal | None = None
+    """In CNY, like the prices. Token costs count only when the model's prices are known."""
+    daily_cost_cap: Decimal | None = None
+    spent_today: Decimal = Decimal(0)
+    """What earlier turns cost today, counted against `daily_cost_cap`."""
+
+    def __post_init__(self) -> None:
+        if self.max_steps < 1 or self.max_consecutive_failures < 1:
+            raise ValueError('max_steps and max_consecutive_failures must be at least 1')
+        if any(cap is not None and cap <= 0 for cap in (self.turn_cost_cap, self.daily_cost_cap)):
+            raise ValueError('cost caps must be positive; use None for no cap')
+
+
+class TurnStopped(Exception):
+    """Ends a turn early. The engine reports it as an `error` event."""
+
+    def __init__(self, code: str, message: str, *, status: str = 'failed',
+                 step_id: str | None = None, reason: str | None = None) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.status = status
+        self.step_id = step_id
+        self.reason = reason
+
+
+# Events that tools send through the Pydantic AI event stream while they run.
+@dataclass(kw_only=True)
+class CastoriceStepProgress(CustomEvent, ui=False):
+    progress: float | None = None
+    detail: str = ''
+
+
+@dataclass(kw_only=True)
+class CastoriceApprovalRequest(CustomEvent, ui=False):
+    approval_id: str
+    arguments_summary: str
+    cost_estimate: CostEstimate | None = None
+
+
+@dataclass
+class _ToolContext:
+    """The `ToolContext` (agent/tools.py) handed to function tools."""
+
+    call_id: str
+    lang: str
+    message_id: str
+    attachments: Sequence[Attachment]
+    _run: RunContext[Any]
+
+    async def progress(self, progress: float | None = None, detail: str = '') -> None:
+        await self._run.emit(CastoriceStepProgress(progress=progress, detail=detail))
+
+
+@dataclass
+class _Step:
+    tool: str
+    spec: ToolSpec | None
+    input: dict[str, Any]
+
+
+@dataclass
+class _Usage:
+    requests: int = 0
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cache_read_tokens: int = 0
+    reasoning_tokens: int = 0
+    tool_requests: dict[str, int] = field(default_factory=dict)
+    cost: Decimal | None = None
+    """Model requests, including DashScope tool fees; None without the model's prices."""
+    tool_cost: Decimal = Decimal(0)
+    """Paid function tools that ran (their cost estimates)."""
+
+    @property
+    def spent(self) -> Decimal:
+        """What is known to have been spent."""
+        return (self.cost or Decimal(0)) + self.tool_cost
+
+    def add(self, usage: RequestUsage, price: ModelPrice | None) -> None:
+        self.requests += 1
+        self.input_tokens += usage.input_tokens
+        self.output_tokens += usage.output_tokens
+        self.cache_read_tokens += usage.cache_read_tokens
+        self.reasoning_tokens += usage.output_reasoning_tokens or 0
+        for key, count in usage.details.items():
+            if key.endswith('_requests'):
+                name = key.removesuffix('_requests')
+                self.tool_requests[name] = self.tool_requests.get(name, 0) + count
+        if price is not None:
+            self.cost = (self.cost or Decimal(0)) + price.cost(usage)
+
+
+@dataclass(eq=False, kw_only=True)
+class _TurnControls(AbstractCapability[Any]):
+    """Applies the turn's budget, steering and last-step rules around each model request."""
+
+    turn: Turn
+
+    @classmethod
+    def get_serialization_name(cls) -> str | None:
+        return None
+
+    async def before_model_request(self, ctx: RunContext[Any], request_context: ModelRequestContext) -> ModelRequestContext:
+        return self.turn._before_request(ctx, request_context)
+
+    async def after_model_request(
+        self, ctx: RunContext[Any], *, request_context: ModelRequestContext, response: ModelResponse
+    ) -> ModelResponse:
+        self.turn._after_response(ctx, response)
+        return response
+
+
+class Turn:
+    """One user message and the agent's work on it. Iterate `events()` once."""
+
+    def __init__(
+        self,
+        model: Model,
+        prompt: str,
+        *,
+        images: Sequence[tuple[bytes, str]] = (),
+        attachments: Sequence[Attachment] = (),
+        history: Sequence[Mapping[str, Any]] = (),
+        tools: Sequence[ToolSpec] = (),
+        instructions: str | None = None,
+        thinking: bool = True,
+        lang: str = 'zh-CN',
+        limits: TurnLimits | None = None,
+        price: ModelPrice | None = None,
+        approved_tools: set[str] | None = None,
+        message_id: str | None = None,
+        conversation_id: str | None = None,
+    ) -> None:
+        self.message_id = message_id or f'msg_{uuid.uuid4().hex}'
+        self.conversation_id = conversation_id
+        self._model = model
+        self._prompt = prompt
+        self._images = list(images)
+        self._attachments = tuple(attachments)
+        self._history = history_messages(history)
+        self._tools = {tool.name: tool for tool in tools}
+        self._native = {tool.native: tool for tool in tools if tool.native}
+        self._instructions = instructions
+        self._thinking = thinking
+        self._lang = language(lang)
+        self._limits = limits or TurnLimits()
+        self._price = price
+        # Tools approved under the 'once' policy. The caller shares one set per conversation.
+        self._approved_tools = approved_tools if approved_tools is not None else set()
+        self._run: Any = None
+        self._started = False
+        self._finished = False
+        self._cancel_requested = False
+        self._last_request = False  # No model request can follow the current one.
+        self._steering: list[str] = []
+        self._approvals: dict[str, asyncio.Future[bool]] = {}
+        self._failures: dict[str, int] = {}
+        self._steps: dict[str, _Step] = {}
+        self._declined: set[str] = set()
+        self._rendered: dict[str, Rendered] = {}
+        self._citations: dict[tuple[Any, ...], str] = {}
+        self._artifact_count = 0
+        self._usage = _Usage()
+        self._stop: TurnStopped | None = None
+
+    # ------------------------------------------------------------ control from other requests
+    @property
+    def finished(self) -> bool:
+        return self._finished
+
+    def cancel(self) -> None:
+        """Stop the turn: the model stream and any running tools are cancelled."""
+        self._cancel_requested = True
+        if self._run is not None:
+            self._run.cancel()
+
+    def steer(self, message: str) -> bool:
+        """Queue a user message for the next model request. False if no request can follow any more."""
+        message = message.strip()
+        if self._finished or self._last_request or not message:
+            return False
+        self._steering.append(message)
+        return True
+
+    def decide(self, approval_id: str, approved: bool) -> bool:
+        """Answer an `approval.required` event. False if there is no such pending approval."""
+        future = self._approvals.get(approval_id)
+        if future is None or future.done():
+            return False
+        future.set_result(approved)
+        return True
+
+    # ------------------------------------------------------------ the loop
+    async def events(self) -> AsyncIterator[ev._Event]:
+        if self._started:
+            raise RuntimeError('A turn runs only once.')
+        self._started = True
+        yield ev.MessageStart(message_id=self.message_id, conversation_id=self.conversation_id)
+        status, error = 'completed', None
+        try:
+            async with self._agent().run_stream_events(
+                self._user_prompt(),
+                message_history=self._history or None,
+                model_settings={'dashscope_enable_thinking': self._thinking},
+                usage_limits=UsageLimits(request_limit=self._limits.max_steps),
+            ) as run:
+                self._run = run
+                if self._cancel_requested:
+                    run.cancel()
+                async for event in run:
+                    for out in self._translate(event):
+                        yield out
+                    if self._stop is not None:
+                        raise self._stop
+        except Exception as exc:  # Every failure ends the turn with an `error` event.
+            status, error = self._classify(exc)
+        finally:
+            self._finished = True
+            self._run = None
+            for future in self._approvals.values():
+                future.cancel()
+        for out in self._close_open_steps():
+            yield out
+        if error is not None:
+            yield error
+        yield self._usage_event()
+        yield ev.MessageEnd(message_id=self.message_id, status=status)
+
+    def _agent(self) -> Agent[None, str]:
+        tools = [self._function_tool(spec) for spec in self._tools.values() if spec.handler is not None]
+        capabilities: list[Any] = [
+            NativeTool(DashScopeBuiltinTool(name=spec.native))  # type: ignore[arg-type]
+            for spec in self._tools.values() if spec.native
+        ]
+        capabilities.append(_TurnControls(turn=self))
+        # `retries` counts Pydantic AI's own retries (invalid arguments): with the default of two
+        # consecutive failures, a second invalid call in a row ends the turn too.
+        return Agent(self._model, instructions=self._full_instructions(), tools=tools, capabilities=capabilities,
+                     retries=self._limits.max_consecutive_failures - 1, name='castorice')
+
+    def _full_instructions(self) -> str | None:
+        if not self._attachments:
+            return self._instructions
+        files = '\n'.join(f'- {item.filename} ({text(self._lang, f"kind.{item.kind}")}, file_id: {item.file_id})'
+                          for item in self._attachments)
+        note = text(self._lang, 'attachments.list', files=files)
+        return f'{self._instructions}\n\n{note}' if self._instructions else note
+
+    def _user_prompt(self) -> str | list[Any]:
+        if not self._images:
+            return self._prompt
+        return [self._prompt, *(BinaryContent(data, media_type=media_type) for data, media_type in self._images)]
+
+    # ------------------------------------------------------------ hooks around model requests
+    def _before_request(self, ctx: RunContext[Any], request_context: ModelRequestContext) -> ModelRequestContext:
+        self._check_budget()
+        self._deliver_steering(ctx)
+        if ctx.run_step >= self._limits.max_steps:
+            self._last_request = True
+            parameters = request_context.model_request_parameters
+            final = InstructionPart(text(self._lang, 'turn.final_step'), dynamic=True)
+            parameters = replace(parameters, function_tools=[], native_tools=[],
+                                 instruction_parts=[*(parameters.instruction_parts or []), final])
+            request_context = replace(request_context, model_request_parameters=parameters)
+        return request_context
+
+    def _after_response(self, ctx: RunContext[Any], response: ModelResponse) -> None:
+        self._usage.add(response.usage, self._price)
+        calls_tools = any(isinstance(part, ToolCallPart) and not isinstance(part, NativeToolCallPart)
+                          for part in response.parts)
+        if calls_tools:
+            return
+        if self._steering and not self._last_request:
+            # The model has answered. Enqueued now, the message makes Pydantic AI send one more
+            # request instead of ending the run.
+            self._deliver_steering(ctx)
+        else:
+            self._last_request = True
+
+    # ------------------------------------------------------------ cost caps
+    def _currency(self) -> str:
+        return self._price.currency if self._price else 'CNY'
+
+    def _check_budget(self) -> None:
+        limits, spent = self._limits, self._usage.spent
+        if limits.turn_cost_cap is not None and spent >= limits.turn_cost_cap:
+            message = text(self._lang, 'turn.budget', cap=money(limits.turn_cost_cap), currency=self._currency())
+            raise TurnStopped('budget_exceeded', message, status='incomplete')
+        if limits.daily_cost_cap is not None and limits.spent_today + spent >= limits.daily_cost_cap:
+            message = text(self._lang, 'turn.daily_budget', cap=money(limits.daily_cost_cap), currency=self._currency())
+            raise TurnStopped('budget_exceeded', message, status='incomplete')
+
+    def _budget_left(self) -> Decimal | None:
+        limits, spent = self._limits, self._usage.spent
+        left = [cap - spent for cap in (limits.turn_cost_cap,) if cap is not None]
+        if limits.daily_cost_cap is not None:
+            left.append(limits.daily_cost_cap - limits.spent_today - spent)
+        return min(left) if left else None
+
+    def _over_budget(self, estimate: CostEstimate | None) -> str | None:
+        """Why a paid tool call must not run, or None if the caps allow it."""
+        left = self._budget_left()
+        if estimate is None or left is None or estimate.amount <= left:
+            return None
+        return text(self._lang, 'tool.over_budget', amount=money(estimate.amount), left=money(max(left, Decimal(0))),
+                    currency=estimate.currency)
+
+    def _deliver_steering(self, ctx: RunContext[Any]) -> None:
+        while self._steering:
+            ctx.enqueue(self._steering.pop(0))
+
+    # ------------------------------------------------------------ function tools
+    def _function_tool(self, spec: ToolSpec) -> Tool[Any]:
+        async def call(ctx: RunContext[Any], **arguments: Any) -> Any:
+            return await self._call(spec, ctx, arguments)
+
+        assert spec.parameters is not None
+        return Tool.from_schema(call, name=spec.name, description=spec.description or None,
+                                json_schema=spec.parameters.model_json_schema(), takes_ctx=True)
+
+    async def _call(self, spec: ToolSpec, ctx: RunContext[Any], arguments: dict[str, Any]) -> Any:
+        assert spec.parameters is not None and spec.handler is not None
+        call_id = ctx.tool_call_id or ''
+        try:
+            parsed = spec.parameters.model_validate(arguments)
+        except ValidationError as exc:
+            raise ModelRetry(f'Invalid arguments for {spec.name}: {exc}') from exc
+        estimate = spec.estimate_cost(parsed) if spec.estimate_cost else None
+        reason = self._over_budget(estimate)
+        if reason is None:
+            if not await self._approve(spec, ctx, call_id, parsed, estimate):
+                self._declined.add(call_id)
+                raise ToolFailed(text(self._lang, 'tool.declined'))
+            seconds = spec.timeout or self._limits.tool_timeout
+            context = _ToolContext(call_id, self._lang, self.message_id, self._attachments, ctx)
+            try:
+                async with asyncio.timeout(seconds):
+                    output = await spec.handler(context, parsed)
+            except ModelRetry:
+                raise
+            except TimeoutError:
+                reason = text(self._lang, 'reason.timeout', seconds=f'{seconds:g}')
+            except ToolFailed as exc:
+                reason = exc.message
+            except Exception as exc:  # A tool's error goes back to the model as its result.
+                reason = str(exc) or type(exc).__name__
+            else:
+                self._failures.pop(spec.name, None)
+                if estimate is not None:
+                    self._usage.tool_cost += estimate.amount
+                self._rendered[call_id] = spec.rendered(output, parsed.model_dump(mode='json'), self._lang)
+                return output
+        reason = _shorten(reason)
+        failures = self._failures.get(spec.name, 0) + 1
+        self._failures[spec.name] = failures
+        if failures >= self._limits.max_consecutive_failures:
+            raise TurnStopped('tool_failed', self._failed_twice(spec.name, reason), step_id=call_id, reason=reason)
+        raise ToolFailed(reason)
+
+    async def _approve(self, spec: ToolSpec, ctx: RunContext[Any], call_id: str, arguments: BaseModel,
+                       estimate: CostEstimate | None) -> bool:
+        if spec.approval == 'auto' or (spec.approval == 'once' and spec.name in self._approved_tools):
+            return True
+        approval_id = f'apr_{uuid.uuid4().hex[:16]}'
+        future: asyncio.Future[bool] = asyncio.get_running_loop().create_future()
+        self._approvals[approval_id] = future
+        summary = json.dumps(arguments.model_dump(mode='json'), ensure_ascii=False)
+        try:
+            await ctx.emit(CastoriceApprovalRequest(approval_id=approval_id, cost_estimate=estimate,
+                                                    arguments_summary=_shorten(summary, MAX_SUMMARY_ARGUMENTS)))
+            async with asyncio.timeout(self._limits.approval_timeout):
+                approved = await future
+        except TimeoutError:
+            approved = False
+        finally:
+            self._approvals.pop(approval_id, None)
+        if approved and spec.approval == 'once':
+            self._approved_tools.add(spec.name)
+        return approved
+
+    def _failed_twice(self, tool: str, reason: str) -> str:
+        spec = self._tools.get(tool) or self._native.get(tool)
+        return text(self._lang, 'tool.failed_twice', tool=spec.title(self._lang) if spec else tool, reason=reason)
+
+    # ------------------------------------------------------------ Pydantic AI events -> protocol events
+    def _translate(self, event: Any) -> Iterator[ev._Event]:
+        if isinstance(event, PartStartEvent):
+            part = event.part
+            if isinstance(part, TextPart):
+                if part.content:
+                    yield ev.TextDelta(text=part.content)
+            elif isinstance(part, ThinkingPart):
+                if self._thinking and part.content:
+                    yield ev.ReasoningDelta(text=part.content)
+            elif isinstance(part, NativeToolCallPart):
+                yield from self._native_call(part)
+            elif isinstance(part, NativeToolReturnPart):
+                yield from self._native_result(part)
+        elif isinstance(event, PartDeltaEvent):
+            delta = event.delta
+            if isinstance(delta, TextPartDelta):
+                if delta.content_delta:
+                    yield ev.TextDelta(text=delta.content_delta)
+            elif isinstance(delta, ThinkingPartDelta):
+                if self._thinking and delta.content_delta:
+                    yield ev.ReasoningDelta(text=delta.content_delta)
+        elif isinstance(event, FunctionToolCallEvent):
+            part = event.part
+            yield from self._open_step(part.tool_call_id, self._tools.get(part.tool_name), part.tool_name, _arguments(part.args))
+        elif isinstance(event, FunctionToolResultEvent):
+            yield from self._function_result(event.part)
+        elif isinstance(event, CastoriceStepProgress):
+            if event.tool_call_id in self._steps:
+                yield ev.StepProgress(step_id=event.tool_call_id, progress=event.progress, detail=event.detail)
+        elif isinstance(event, CastoriceApprovalRequest):
+            step = self._steps.get(event.tool_call_id or '')
+            estimate = event.cost_estimate
+            yield ev.ApprovalRequired(
+                approval_id=event.approval_id, step_id=event.tool_call_id or '',
+                tool=step.tool if step else event.tool_name or '', arguments_summary=event.arguments_summary,
+                cost_estimate=ev.CostEstimate(amount=float(estimate.amount), currency=estimate.currency) if estimate else None,
+            )
+
+    def _open_step(self, step_id: str, spec: ToolSpec | None, tool: str, arguments: dict[str, Any]) -> Iterator[ev._Event]:
+        name = spec.name if spec else tool
+        self._steps[step_id] = _Step(name, spec, arguments)
+        yield ev.StepStart(step_id=step_id, tool=name, label=spec.label(self._lang) if spec else tool, input=arguments or None)
+
+    def _native_call(self, part: NativeToolCallPart) -> Iterator[ev._Event]:
+        arguments = _arguments(part.args)
+        step = self._steps.get(part.tool_call_id)
+        if step is None:
+            yield from self._open_step(part.tool_call_id, self._native.get(part.tool_name), part.tool_name, arguments)
+        elif arguments:
+            # The finished item replaces the started one and may say more (the code that ran).
+            step.input = arguments
+
+    def _native_result(self, part: NativeToolReturnPart) -> Iterator[ev._Event]:
+        if part.tool_call_id not in self._steps:
+            yield from self._open_step(part.tool_call_id, self._native.get(part.tool_name), part.tool_name, {})
+        step = self._steps.pop(part.tool_call_id)
+        if part.outcome == 'failed':
+            reason = _reason(part.content) or text(self._lang, 'reason.unknown')
+            yield ev.StepEnd(step_id=part.tool_call_id, status='failed', summary=text(self._lang, 'step.failed', reason=reason),
+                             input=step.input or None, output=_jsonable(part.content))
+            failures = self._failures.get(step.tool, 0) + 1
+            self._failures[step.tool] = failures
+            if failures >= self._limits.max_consecutive_failures:
+                self._stop = TurnStopped('tool_failed', self._failed_twice(step.tool, reason))
+            return
+        self._failures.pop(step.tool, None)
+        rendered = (step.spec.rendered(part.content, step.input, self._lang) if step.spec
+                    else Rendered(text(self._lang, 'step.done'), output=part.content))
+        yield from self._finish(part.tool_call_id, step, rendered)
+
+    def _function_result(self, part: ToolReturnPart) -> Iterator[ev._Event]:
+        step = self._steps.pop(part.tool_call_id, None)
+        if step is None:
+            return
+        if part.tool_call_id in self._declined:
+            yield ev.StepEnd(step_id=part.tool_call_id, status='declined', summary=text(self._lang, 'step.declined'),
+                             input=step.input or None)
+        elif part.outcome in ('interrupted', 'skipped'):
+            yield ev.StepEnd(step_id=part.tool_call_id, status='cancelled', summary=text(self._lang, 'step.cancelled'),
+                             input=step.input or None)
+        elif part.outcome != 'success':
+            reason = _reason(part.content) or text(self._lang, 'reason.unknown')
+            yield ev.StepEnd(step_id=part.tool_call_id, status='failed', summary=text(self._lang, 'step.failed', reason=reason),
+                             input=step.input or None)
+        else:
+            rendered = self._rendered.pop(part.tool_call_id, None)
+            if rendered is None:
+                rendered = (step.spec.rendered(part.content, step.input, self._lang) if step.spec
+                            else Rendered(text(self._lang, 'step.done'), output=part.content))
+            yield from self._finish(part.tool_call_id, step, rendered)
+
+    def _finish(self, step_id: str, step: _Step, rendered: Rendered) -> Iterator[ev._Event]:
+        citation_ids: list[str] = []
+        for source in rendered.sources:
+            key = (source.source_type, source.url, source.file_id, source.page, source.quote)
+            citation_id = self._citations.get(key)
+            if citation_id is None:
+                citation_id = self._citations[key] = f'c{len(self._citations) + 1}'
+                yield ev.Citation(id=citation_id, source_type=source.source_type, title=source.title, url=source.url,
+                                  file_id=source.file_id, page=source.page, quote=source.quote)
+            if citation_id not in citation_ids:
+                citation_ids.append(citation_id)
+        artifact_ids: list[str] = []
+        for media in rendered.media:
+            self._artifact_count += 1
+            artifact_id = f'a{self._artifact_count}'
+            yield ev.Artifact(artifact_id=artifact_id, kind=media.kind, uri=media.uri, title=media.title)
+            artifact_ids.append(artifact_id)
+        yield ev.StepEnd(step_id=step_id, status='completed', summary=rendered.summary, citations=citation_ids,
+                         artifacts=artifact_ids, input=step.input or None, output=_jsonable(rendered.output))
+
+    # ------------------------------------------------------------ the end of a turn
+    def _classify(self, exc: BaseException) -> tuple[str, ev.Error | None]:
+        lang = self._lang
+        stop = _find(exc, TurnStopped)
+        if stop is not None:
+            self._stop = stop
+            return stop.status, ev.Error(code=stop.code, message=stop.message)  # type: ignore[arg-type]
+        if self._cancel_requested or _find(exc, RunCancelled) is not None:
+            return 'cancelled', None
+        if isinstance(exc, UsageLimitExceeded):
+            return 'incomplete', ev.Error(code='max_steps', message=text(lang, 'turn.max_steps', count=self._limits.max_steps))
+        if isinstance(exc, ModelHTTPError):
+            code = 'rate_limited' if exc.status_code == 429 else 'model_error'
+            retryable = exc.status_code in (408, 409, 429) or exc.status_code >= 500
+            return 'failed', ev.Error(code=code, message=_http_error_message(exc), retryable=retryable)
+        if isinstance(exc, ModelAPIError):
+            return 'failed', ev.Error(code='model_error', message=_message(exc), retryable=True)
+        if isinstance(exc, UnexpectedModelBehavior):
+            match = re.match(r"Tool '([^']+)' exceeded max retries", _message(exc))
+            if match:
+                # Pydantic AI's own retries (invalid arguments) ran out; close that tool's step as failed.
+                tool = match.group(1)
+                reason = _shorten(str(exc.__cause__)) if exc.__cause__ else text(lang, 'reason.unknown')
+                step_id = next((key for key, step in reversed(self._steps.items()) if step.tool == tool), None)
+                self._stop = TurnStopped('tool_failed', self._failed_twice(tool, reason), step_id=step_id, reason=reason)
+                return 'failed', ev.Error(code='tool_failed', message=self._stop.message)
+            return 'failed', ev.Error(code='model_error', message=_message(exc), retryable=True)
+        logger.error('Agent turn %s failed', self.message_id, exc_info=exc)
+        return 'failed', ev.Error(code='internal', message=text(lang, 'turn.internal', name=type(exc).__name__))
+
+    def _close_open_steps(self) -> Iterator[ev._Event]:
+        stop = self._stop
+        for step_id, step in self._steps.items():
+            if stop is not None and stop.step_id == step_id:
+                summary = text(self._lang, 'step.failed', reason=stop.reason or text(self._lang, 'reason.unknown'))
+                yield ev.StepEnd(step_id=step_id, status='failed', summary=summary, input=step.input or None)
+            else:
+                yield ev.StepEnd(step_id=step_id, status='cancelled', summary=text(self._lang, 'step.cancelled'),
+                                 input=step.input or None)
+        self._steps.clear()
+
+    def _usage_event(self) -> ev.Usage:
+        usage = self._usage
+        tool_requests: dict[str, int] = {}
+        for native, count in usage.tool_requests.items():
+            spec = self._native.get(native)
+            name = spec.name if spec else native
+            tool_requests[name] = tool_requests.get(name, 0) + count
+        known = usage.cost is not None and self._price is not None
+        return ev.Usage(
+            input_tokens=usage.input_tokens, output_tokens=usage.output_tokens,
+            cost=float(round(usage.spent, 6)) if known else None,
+            currency=self._price.currency if known else None,  # type: ignore[union-attr]
+            requests=usage.requests, tool_requests=tool_requests,
+            cache_read_tokens=usage.cache_read_tokens, reasoning_tokens=usage.reasoning_tokens,
+        )
+
+
+def build_model(route: Mapping[str, Any]) -> DashScopeResponsesModel:
+    """The model for a settings route: {'model', 'api_key', 'base_url'} from Configuration.runtime()."""
+    return DashScopeResponsesModel(route['model'], api_key=route.get('api_key') or '',
+                                   base_url=route.get('base_url') or DEFAULT_BASE_URL)
+
+
+def history_messages(messages: Sequence[Mapping[str, Any]]) -> list[ModelMessage]:
+    """Earlier turns as Pydantic AI messages. Only the text of user and assistant messages is kept."""
+    result: list[ModelMessage] = []
+    for message in messages:
+        content = message.get('content')
+        if not isinstance(content, str) or not content.strip():
+            continue
+        if message.get('role') == 'user':
+            result.append(ModelRequest(parts=[UserPromptPart(content)]))
+        elif message.get('role') == 'assistant':
+            result.append(ModelResponse(parts=[TextPart(content)]))
+    return result
+
+
+_E = TypeVar('_E', bound=BaseException)
+
+
+def _find(exc: BaseException | None, kind: type[_E]) -> _E | None:
+    """`exc` or the first exception of `kind` among its causes, contexts and group members."""
+    stack, seen = [exc], set()
+    while stack:
+        current = stack.pop()
+        if current is None or id(current) in seen:
+            continue
+        seen.add(id(current))
+        if isinstance(current, kind):
+            return current
+        if isinstance(current, BaseExceptionGroup):
+            stack.extend(current.exceptions)
+        stack.extend((current.__cause__, current.__context__))
+    return None
+
+
+def _arguments(args: Any) -> dict[str, Any]:
+    if isinstance(args, dict):
+        return args
+    if isinstance(args, str) and args.strip():
+        try:
+            value = json.loads(args)
+        except ValueError:
+            return {'raw': args}
+        return value if isinstance(value, dict) else {'value': value}
+    return {}
+
+
+def _reason(content: Any) -> str:
+    if isinstance(content, str):
+        return _shorten(content)
+    if isinstance(content, list) and content and all(isinstance(item, dict) and 'msg' in item for item in content):
+        return _shorten('; '.join(str(item['msg']) for item in content))
+    if content in (None, '', [], {}):
+        return ''
+    return _shorten(json.dumps(_jsonable(content), ensure_ascii=False))
+
+
+def _shorten(value: str, limit: int = MAX_REASON_LENGTH) -> str:
+    value = ' '.join(value.split())
+    return value if len(value) <= limit else value[: limit - 1] + '…'
+
+
+def _message(exc: BaseException) -> str:
+    return _shorten(str(getattr(exc, 'message', None) or exc))
+
+
+def _jsonable(value: Any) -> Any:
+    return to_jsonable_python(value, fallback=str)
+
+
+def _http_error_message(exc: ModelHTTPError) -> str:
+    body = exc.body
+    if isinstance(body, dict):
+        error = body.get('error')
+        message = (error.get('message') if isinstance(error, dict) else error) or body.get('message')
+        if message:
+            return _shorten(str(message))
+    if isinstance(body, str) and body.strip():
+        return _shorten(body)
+    return f'HTTP {exc.status_code}'

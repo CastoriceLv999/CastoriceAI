@@ -6,6 +6,9 @@ uvicorn==0.48.0
 python-multipart==0.0.32
 pydantic==2.12.4
 openai==2.38.0
+# Agent engine (ROADMAP decision D6). Core package only: providers/dashscope_responses.py
+# talks to DashScope itself, so the openai extra (which needs openai>=3.50) is not used.
+pydantic-ai-slim==2.81.0
 python-dotenv==1.1.0
 httpx==0.28.1
 dashscope==1.27.7
