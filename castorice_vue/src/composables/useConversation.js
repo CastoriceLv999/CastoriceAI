@@ -101,7 +101,7 @@ export function useConversation({ storageKey, agent = false, settings, storage, 
         }
       }
       const reply = streamingMsg.value
-      if (!reply.content.trim() && !reply.images.length && !reply.videos?.length && !reply.agentError) throw new Error('模型未返回有效内容，请重试')
+      if (!reply.content.trim() && !reply.images.length && !reply.videos?.length && !reply.charts?.length && !reply.agentError) throw new Error('模型未返回有效内容，请重试')
       messages.value.push({ ...reply, isToolCalling: false })
       if (!replay) attachments.value = attachments.value.filter(file => !consumed.includes(file.file_id))
     } catch (error) {

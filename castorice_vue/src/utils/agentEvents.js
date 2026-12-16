@@ -1,6 +1,7 @@
 // Agent event protocol v1 (castorice_backend/agent/events.py), served by POST /api/v1/agent.
 // Each Server-Sent Event carries one typed event; applyAgentEvent folds them into the reply
 // message that the conversation shows and saves.
+import { decodeChart } from './chart.js'
 
 // The tool menu on the Agent page -> tool names for the request (null: the agent chooses).
 export const AGENT_TOOLS = Object.freeze({
@@ -8,6 +9,7 @@ export const AGENT_TOOLS = Object.freeze({
   search: ['web_search'],
   web_extract: ['web_extract'],
   code: ['run_code'],
+  chart: ['create_chart'],
   search_image: ['search_images'],
   image_search: ['find_similar_image'],
   documents: ['search_documents'],
@@ -17,7 +19,7 @@ export const AGENT_TOOLS = Object.freeze({
 
 export const AGENT_TOOL_CHOICES = Object.freeze([
   ['auto', '智能选择', 'Auto'], ['search', '联网搜索', 'Web search'], ['web_extract', '网页读取', 'Read web pages'],
-  ['code', '代码工具', 'Code'], ['search_image', '文字搜图', 'Image search'], ['image_search', '以图搜图', 'Similar images'],
+  ['code', '代码工具', 'Code'], ['chart', '绘制图表', 'Chart'], ['search_image', '文字搜图', 'Image search'], ['image_search', '以图搜图', 'Similar images'],
   ['documents', '文档检索', 'Documents'], ['image_gen', '生成图片', 'Generate images'], ['video_gen', '生成视频', 'Generate a video'],
 ])
 
@@ -26,6 +28,7 @@ const TOOL_TITLES = {
   search_images: ['图片搜索', 'Image search'], find_similar_image: ['以图搜图', 'Similar image search'],
   search_documents: ['文档检索', 'Document search'], ocr_image: ['图片文字识别', 'Image text recognition'],
   generate_image: ['图片生成', 'Image generation'], generate_video: ['视频生成', 'Video generation'],
+  create_chart: ['图表绘制', 'Chart'],
 }
 
 const MAX_SAVED_OUTPUT = 4000
@@ -42,7 +45,7 @@ export function toolTitle(tool, lang = 'zh-CN') {
 export function newAgentReply() {
   return {
     id: crypto.randomUUID(), createdAt: Date.now(), role: 'assistant', content: '', reasoning: '',
-    images: [], videos: [], steps: [], citations: [], approvals: [], usage: null, agentError: null,
+    images: [], videos: [], charts: [], steps: [], citations: [], approvals: [], usage: null, agentError: null,
     status: 'running', turnId: null, conversationId: null,
   }
 }
@@ -88,6 +91,8 @@ export function applyAgentEvent(reply, event) {
     case 'artifact':
       if (event.kind === 'image') reply.images.push({ url: event.uri, title: event.title, artifactId: event.artifact_id })
       else if (event.kind === 'video') reply.videos.push({ url: event.uri, title: event.title, artifactId: event.artifact_id })
+      // A chart's URI holds its data; null when it cannot be drawn, so the card can say so.
+      else if (event.kind === 'chart') (reply.charts ||= []).push({ title: event.title, artifactId: event.artifact_id, spec: decodeChart(event.uri) })
       break
     case 'step.end': {
       const item = step(event.step_id)

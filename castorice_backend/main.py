@@ -10,6 +10,7 @@ from collections import OrderedDict
 from typing import Literal
 from agent_tools import build_request, agent_events
 from agent.api import agent_router, conversations_router
+from agent.charts import CHART_TOOL
 from agent.local_tools import Passage, VideoTask, local_tools
 from agent.tools import BUILTIN_TOOLS, ToolError, ToolRegistry
 from storage import AgentLog, Database
@@ -1151,7 +1152,7 @@ class AgentServices:
         return VideoTask(task_id, status, uri=await proxy_video_url(url) if url else None)
 
 
-agent_registry = ToolRegistry([*BUILTIN_TOOLS, *local_tools(AgentServices(), tasks=agent_log)])
+agent_registry = ToolRegistry([*BUILTIN_TOOLS, *local_tools(AgentServices(), tasks=agent_log), CHART_TOOL])
 # Pydantic AI loads on the first agent turn, not here.
 app.include_router(agent_router(configuration.runtime, file_store, instructions=AGENT_INSTRUCTIONS, registry=agent_registry,
                                 log=agent_log, budget=lambda: configuration.value['budget']))

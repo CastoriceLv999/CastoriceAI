@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { applyAgentEvent, formatCost, newAgentReply, toolsFor, toolTitle } from './agentEvents.js'
+import { CHART_URI_PREFIX } from './chart.js'
 
 const apply = (reply, ...events) => { for (const event of events) applyAgentEvent(reply, event); return reply }
 
@@ -52,10 +53,24 @@ test('large step output keeps only a preview', () => {
   assert.equal(reply.steps[0].output.preview.length, 4000)
 })
 
+test('a chart artifact becomes a chart card, or a notice when it cannot be drawn', () => {
+  const spec = { version: 1, chart_type: 'line', title: '访问量', categories: ['1月', '2月'], series: [{ name: '访问量', values: [3, 5] }], unit: '', caption: '' }
+  const uri = CHART_URI_PREFIX + Buffer.from(JSON.stringify(spec)).toString('base64')
+  const reply = apply(newAgentReply(), { type: 'step.start', step_id: 's1', tool: 'create_chart', label: '正在绘制图表' },
+    { type: 'artifact', artifact_id: 'a1', kind: 'chart', uri, title: '访问量' },
+    { type: 'artifact', artifact_id: 'a2', kind: 'chart', uri: `${CHART_URI_PREFIX}e30=`, title: 'broken' },
+    { type: 'step.end', step_id: 's1', status: 'completed', summary: '已绘制图表：访问量', citations: [], artifacts: ['a1', 'a2'] })
+  assert.deepEqual(reply.charts.map(item => [item.artifactId, item.title, item.spec?.type ?? null]), [['a1', '访问量', 'line'], ['a2', 'broken', null]])
+  assert.deepEqual(reply.charts[0].spec.series, [{ name: '访问量', values: [3, 5] }])
+  assert.deepEqual(reply.images, [])
+})
+
 test('tool menu, titles and costs', () => {
   assert.equal(toolsFor('auto'), null)
   assert.deepEqual(toolsFor('search'), ['web_search'])
   assert.deepEqual(toolsFor('video_gen'), ['generate_video'])
+  assert.deepEqual(toolsFor('chart'), ['create_chart'])
+  assert.equal(toolTitle('create_chart', 'en-US'), 'Chart')
   assert.equal(toolsFor('unknown'), null)
   assert.equal(toolTitle('search_documents'), '文档检索')
   assert.equal(toolTitle('generate_image', 'en-US'), 'Image generation')

@@ -67,6 +67,10 @@
               <div v-if="msg.videos?.length" class="message-videos">
                 <video v-for="video in msg.videos" :key="video.url" :src="video.url" controls preload="metadata" :aria-label="video.title || label('生成的视频', 'Generated video')"></video>
               </div>
+              <template v-for="item in msg.charts || []" :key="item.artifactId">
+                <ChartCard v-if="item.spec" :chart="item.spec" />
+                <p v-else class="message-state">{{ label('无法显示图表：数据格式不正确。', 'Could not show the chart: its data is not in the expected format.') }}</p>
+              </template>
               <div v-if="msg.files?.length" class="message-files">
                 <template v-for="file in msg.files" :key="file.file_id">
                   <button v-if="file.type === 'image'" @click="openPreview(file.url)" :aria-label="file.filename"><img :src="file.url" :alt="file.filename" /></button>
@@ -108,6 +112,7 @@
 <script setup>
 import { computed, inject, ref, watch, nextTick, onMounted, onBeforeUnmount } from 'vue'
 import MessageContent from './MessageContent.vue'
+import ChartCard from './ChartCard.vue'
 import { copyText } from '../utils/clipboard.js'
 import { defaultAppearance } from '../composables/useApplicationSettings.js'
 import { formatCost, toolTitle } from '../utils/agentEvents.js'
@@ -175,7 +180,7 @@ function scheduleScroll() {
 }
 function jumpToLatest() { followLatest.value = true; nextTick(scheduleScroll) }
 watch(() => [props.messages.length, props.streamingMsg?.content, props.streamingMsg?.reasoning, props.streamingMsg?.images?.length, props.streamingMsg?.toolInfo,
-  props.streamingMsg?.steps?.length, props.streamingMsg?.approvals?.length, props.streamingMsg?.videos?.length], scheduleScroll, { flush: 'post' })
+  props.streamingMsg?.steps?.length, props.streamingMsg?.approvals?.length, props.streamingMsg?.videos?.length, props.streamingMsg?.charts?.length], scheduleScroll, { flush: 'post' })
 watch(() => props.messages.at(-1), (last, previous) => { if (last !== previous && last?.role === 'user') jumpToLatest() })
 watch(() => props.messages, (messages) => {
   if (undoState.value && !sameMessages(messages, undoState.value.after)) undoState.value = null

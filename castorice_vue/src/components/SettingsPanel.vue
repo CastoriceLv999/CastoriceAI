@@ -41,7 +41,7 @@
         </template>
       </div>
       <div v-if="showAgentParams" class="settings-group">
-        <label>{{ t('agentSettings') }}<select :value="agentTool" @change="updateAgentTool" :aria-label="t('agentSettings')"><option value="auto">🔮 {{ t('toolAuto') }}</option><option value="search">🌐 {{ t('toolSearch') }}</option><option value="web_extract">📄 {{ t('toolWebExtract') }}</option><option value="code">💻 {{ t('toolCode') }}</option><option value="search_image">🖼️ {{ t('toolSearchImage') }}</option><option value="image_search">🔎 {{ t('toolImageSearch') }}</option><option value="documents">▧ {{ t('toolDocuments') }}</option><option value="image_gen">🎨 {{ t('toolImageGen') }}</option><option value="video_gen">🎬 {{ t('toolVideoGen') }}</option></select></label>
+        <label>{{ t('agentSettings') }}<select :value="agentTool" @change="updateAgentTool" :aria-label="t('agentSettings')"><option value="auto">🔮 {{ t('toolAuto') }}</option><option value="search">🌐 {{ t('toolSearch') }}</option><option value="web_extract">📄 {{ t('toolWebExtract') }}</option><option value="code">💻 {{ t('toolCode') }}</option><option value="chart">📊 {{ t('toolChart') }}</option><option value="search_image">🖼️ {{ t('toolSearchImage') }}</option><option value="image_search">🔎 {{ t('toolImageSearch') }}</option><option value="documents">▧ {{ t('toolDocuments') }}</option><option value="image_gen">🎨 {{ t('toolImageGen') }}</option><option value="video_gen">🎬 {{ t('toolVideoGen') }}</option></select></label>
         <p class="settings-hint">{{ t('descAuto') }}</p><p class="settings-hint">{{ t('agentHint') }}</p>
       </div>
       <p class="settings-hint">{{ t('nextRequest') }}</p>
@@ -147,6 +147,7 @@ const i18n = {
     toolSearch: '联网搜索',
     toolWebExtract: '网页抓取',
     toolCode: '代码解释器',
+    toolChart: '绘制图表',
     toolSearchImage: '文搜图',
     toolImageSearch: '图搜图',
     toolDocuments: '文档检索',
@@ -201,6 +202,7 @@ const i18n = {
     toolSearch: 'Web Search',
     toolWebExtract: 'Web Extract',
     toolCode: 'Code Interpreter',
+    toolChart: 'Chart',
     toolSearchImage: 'Text-to-Image Search',
     toolImageSearch: 'Image-to-Image Search',
     toolDocuments: 'Document Search',

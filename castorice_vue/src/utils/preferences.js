@@ -10,7 +10,7 @@ export const VIDEO_RATIOS = ['adaptive', '16:9', '9:16', '1:1', '4:3', '3:4', '2
 const enums = {
   imageMode: ['vision', 'ocr'], studioMode: ['image', 'video'], studioSize: IMAGE_SIZES,
   videoResolution: ['480P', '720P', '1080P'], videoRatio: VIDEO_RATIOS,
-  agentTool: ['auto', 'search', 'web_extract', 'code', 'search_image', 'image_search', 'documents', 'image_gen', 'video_gen'],
+  agentTool: ['auto', 'search', 'web_extract', 'code', 'chart', 'search_image', 'image_search', 'documents', 'image_gen', 'video_gen'],
 }
 export function normalizePreferences(value = {}) {
   const result = { ...DEFAULT_PREFERENCES }
