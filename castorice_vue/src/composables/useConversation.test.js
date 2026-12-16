@@ -3,6 +3,15 @@ import assert from 'node:assert/strict'
 import { effectScope } from 'vue'
 import { useConversation } from './useConversation.js'
 
+function sse(events) {
+  return events.map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join('')
+}
+
+async function waitFor(condition) {
+  for (let i = 0; i < 200 && !condition(); i++) await new Promise(resolve => setTimeout(resolve, 5))
+  assert.ok(condition(), 'condition not reached')
+}
+
 function setup(options = {}) {
   const scope = effectScope()
   const data = new Map()
@@ -72,17 +81,77 @@ test('failed send retains draft and attachments, retry does not send the failure
   } finally { scope.stop() }
 })
 
-test('agent regeneration preserves the original selected tool and image result', async () => {
-  let request
+test('agent turns use protocol v1, keep the selected tool and carry the conversation id', async () => {
+  const requests = []
   const { scope, conversation: c } = setup({ agent: true, fetchImpl: async (url, init) => {
-    request = JSON.parse(init.body)
-    return new Response('data: {"images":[{"url":"https://example.com/a.png"}]}\n\ndata: [DONE]\n\n', { headers: { 'Content-Type': 'text/event-stream' } })
+    requests.push({ url, body: JSON.parse(init.body) })
+    return new Response(sse([
+      { type: 'message.start', message_id: 'msg_1', protocol: 1, conversation_id: 'conv_1' },
+      { type: 'step.start', step_id: 's1', tool: 'search_images', label: '正在搜索图片' },
+      { type: 'artifact', artifact_id: 'a1', kind: 'image', uri: 'https://example.com/a.png', title: 'A' },
+      { type: 'step.end', step_id: 's1', status: 'completed', summary: '找到 1 张图片', citations: [], artifacts: ['a1'] },
+      { type: 'text.delta', text: 'Found one.' },
+      { type: 'usage', input_tokens: 10, output_tokens: 3, cost: 0.03, currency: 'CNY', requests: 1 },
+      { type: 'message.end', message_id: 'msg_1', status: 'completed' }]), { headers: { 'Content-Type': 'text/event-stream' } })
   } })
   try {
     c.loadSession([{ role: 'user', content: 'find', agentTool: 'search_image' }, { role: 'assistant', content: 'old' }])
     await c.regenerate(1)
-    assert.equal(request.tool, 'search_image')
-    assert.equal(c.messages.value.at(-1).images.length, 1)
+    assert.equal(requests[0].url, '/api/v1/agent')
+    assert.deepEqual(requests[0].body.tools, ['search_images'])
+    assert.equal(requests[0].body.lang, 'zh-CN')
+    assert.equal('conversation_id' in requests[0].body, false)
+    const reply = c.messages.value.at(-1)
+    assert.equal(reply.content, 'Found one.')
+    assert.equal(reply.images.length, 1)
+    assert.equal(reply.steps[0].summary, '找到 1 张图片')
+    assert.equal(reply.usage.cost, 0.03)
+    assert.equal(c.conversationId.value, 'conv_1')
+    await c.send('again')
+    assert.equal(requests[1].body.conversation_id, 'conv_1')
+    assert.equal(requests[1].body.tools, null)
+    c.clear()
+    assert.equal(c.conversationId.value, null)
+  } finally { scope.stop() }
+})
+
+test('agent approvals, steering and stopping use the turn endpoints', async () => {
+  const calls = []
+  let finish
+  const { scope, conversation: c } = setup({ agent: true, fetchImpl: async (url, init) => {
+    calls.push({ url, body: init.body ? JSON.parse(init.body) : null })
+    if (url !== '/api/v1/agent') return url.endsWith('/steer') ? Response.json({ queued: true }) : Response.json({ ok: true })
+    const encoder = new TextEncoder()
+    return new Response(new ReadableStream({ start(controller) {
+      const send = (...events) => controller.enqueue(encoder.encode(sse(events)))
+      send({ type: 'message.start', message_id: 'msg_1', protocol: 1, conversation_id: 'conv_1' },
+        { type: 'step.start', step_id: 'call_1', tool: 'generate_image', label: '正在生成图片' },
+        { type: 'approval.required', approval_id: 'apr_1', step_id: 'call_1', tool: 'generate_image', arguments_summary: '{}', cost_estimate: { amount: 0.25, currency: 'CNY' } })
+      finish = () => {
+        send({ type: 'step.end', step_id: 'call_1', status: 'cancelled', summary: '已停止', citations: [], artifacts: [] },
+          { type: 'usage', input_tokens: 1, output_tokens: 1, requests: 1 }, { type: 'message.end', message_id: 'msg_1', status: 'cancelled' })
+        controller.close()
+      }
+    } }), { headers: { 'Content-Type': 'text/event-stream' } })
+  } })
+  try {
+    const pending = c.send('draw a butterfly')
+    await waitFor(() => c.streamingMsg.value?.approvals.length)
+    await c.decide('apr_1', true)
+    assert.equal(c.streamingMsg.value.approvals[0].state, 'approved')
+    assert.deepEqual(calls.at(-1), { url: '/api/v1/agent/msg_1/approvals/apr_1', body: { approved: true } })
+    await c.send('make it blue')
+    assert.deepEqual(calls.at(-1), { url: '/api/v1/agent/msg_1/steer', body: { text: 'make it blue' } })
+    assert.equal(c.messages.value.at(-1).content, 'make it blue')
+    await c.stop()
+    assert.equal(calls.at(-1).url, '/api/v1/agent/msg_1/cancel')
+    assert.equal(c.isBusy.value, true)
+    finish()
+    await pending
+    assert.equal(c.isBusy.value, false)
+    const reply = c.messages.value.at(-1)
+    assert.equal(reply.isStopped, true)
+    assert.equal(reply.steps[0].status, 'cancelled')
   } finally { scope.stop() }
 })
 

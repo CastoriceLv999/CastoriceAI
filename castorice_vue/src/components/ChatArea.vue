@@ -24,6 +24,34 @@
               <span v-for="(tool, i) in (msg.toolCalls || msg.tool_calls)" :key="i">✓ {{ toolName(tool.tool) }}</span>
             </div>
             <details v-if="msg.toolInfo" class="reasoning-panel"><summary>{{ label('工具执行', 'Tool execution') }}</summary><MessageContent :text="'```python\n' + msg.toolInfo + '\n```'" /></details>
+            <ol v-if="msg.steps?.length" class="agent-steps" :aria-label="label('执行步骤', 'Steps')">
+              <li v-for="step in msg.steps" :key="step.id" :class="['agent-step', 'is-' + step.status]">
+                <details>
+                  <summary>
+                    <span class="step-mark" aria-hidden="true">{{ stepMark(step.status) }}</span>
+                    <span class="step-title">{{ step.status === 'running' ? step.label : toolTitle(step.tool, lang) }}</span>
+                    <span v-if="step.status !== 'running' && step.summary" class="step-summary">{{ step.summary }}</span>
+                    <span v-else-if="step.detail" class="step-summary">{{ step.detail }}</span>
+                  </summary>
+                  <div class="step-body">
+                    <template v-if="step.input"><h5>{{ label('输入', 'Input') }}</h5><pre>{{ pretty(step.input) }}</pre></template>
+                    <template v-if="step.output"><h5>{{ label('结果', 'Result') }}</h5><pre>{{ pretty(step.output) }}</pre></template>
+                    <p v-if="!step.input && !step.output">{{ label('没有可显示的详细信息', 'No details to show') }}</p>
+                  </div>
+                </details>
+                <progress v-if="step.status === 'running' && step.progress != null" :value="step.progress" max="1" :aria-label="step.label"></progress>
+              </li>
+            </ol>
+            <div v-for="approval in pendingApprovals(msg)" :key="approval.id" class="approval-card" role="group" :aria-label="label('需要你的确认', 'Approval needed')">
+              <strong>{{ label('需要你的确认：', 'Approval needed: ') }}{{ toolTitle(approval.tool, lang) }}</strong>
+              <pre>{{ pretty(parsed(approval.summary)) }}</pre>
+              <p v-if="approval.cost">{{ label('预计费用约 ', 'Estimated cost: about ') }}{{ formatCost(approval.cost.amount, approval.cost.currency, lang) }}{{ label('（估算，按设置中的费用上限检查）', ' (estimate; checked against the cost caps in Settings)') }}</p>
+              <p v-if="approval.error" class="approval-error" role="alert">{{ approval.error }}</p>
+              <div class="approval-actions">
+                <button type="button" :disabled="approval.state !== 'pending'" @click="emit('approve', { approvalId: approval.id, approved: true })">{{ label('批准', 'Approve') }}</button>
+                <button type="button" :disabled="approval.state !== 'pending'" @click="emit('approve', { approvalId: approval.id, approved: false })">{{ label('拒绝', 'Decline') }}</button>
+              </div>
+            </div>
             <div class="message-surface">
               <form v-if="editingMessage === msg" class="message-editor" @submit.prevent="saveEdit(index)">
                 <textarea v-model="editText" :aria-label="label('编辑问题', 'Edit question')" rows="4" @keydown.esc.prevent="editingMessage = null"></textarea>
@@ -36,6 +64,9 @@
               <div v-if="msg.images?.length" class="message-images">
                 <button v-for="(image, i) in msg.images" :key="i" @click="openPreview(image.url)" :aria-label="image.title || label('预览图片', 'Preview image')"><img :src="image.url" :alt="image.title || ''" loading="lazy" /><span>{{ image.title }}</span></button>
               </div>
+              <div v-if="msg.videos?.length" class="message-videos">
+                <video v-for="video in msg.videos" :key="video.url" :src="video.url" controls preload="metadata" :aria-label="video.title || label('生成的视频', 'Generated video')"></video>
+              </div>
               <div v-if="msg.files?.length" class="message-files">
                 <template v-for="file in msg.files" :key="file.file_id">
                   <button v-if="file.type === 'image'" @click="openPreview(file.url)" :aria-label="file.filename"><img :src="file.url" :alt="file.filename" /></button>
@@ -45,7 +76,15 @@
               <div v-if="msg.searchResults?.length" class="message-sources">
                 <template v-for="(source, i) in msg.searchResults" :key="i"><a v-if="safeLink(source.url)" :href="source.url" target="_blank" rel="noopener noreferrer">{{ source.title || source.url }}</a></template>
               </div>
+              <div v-if="msg.citations?.length" class="message-sources" :aria-label="label('来源', 'Sources')">
+                <template v-for="(citation, i) in msg.citations" :key="citation.id">
+                  <a v-if="safeLink(citation.url)" :href="citation.url" target="_blank" rel="noopener noreferrer" :title="citation.quote || citation.url">[{{ i + 1 }}] {{ citation.title || citation.url }}</a>
+                  <span v-else class="document-source" :title="citation.quote || ''">[{{ i + 1 }}] ▧ {{ citation.title }}<template v-if="citation.page"> · {{ label(`第 ${citation.page} 页`, `p. ${citation.page}`) }}</template></span>
+                </template>
+              </div>
             </div>
+            <span v-if="msg.agentError && !msg.isAgentError" class="message-state agent-notice" role="status">⚠ {{ msg.agentError.message }}</span>
+            <span v-if="msg.usage && msg !== streamingMsg" class="message-usage">{{ usageText(msg.usage) }}</span>
             <span v-if="msg.isInterrupted" class="message-state" role="status">{{ label('生成因刷新或关闭页面而中断，可重新生成。', 'Generation was interrupted by a reload or closing the page. You can regenerate.') }}</span>
             <span v-else-if="msg.isStopped" class="message-state">{{ label('已停止生成', 'Generation stopped') }}</span>
             <div v-if="msg !== streamingMsg" class="message-actions">
@@ -71,9 +110,10 @@ import { computed, inject, ref, watch, nextTick, onMounted, onBeforeUnmount } fr
 import MessageContent from './MessageContent.vue'
 import { copyText } from '../utils/clipboard.js'
 import { defaultAppearance } from '../composables/useApplicationSettings.js'
+import { formatCost, toolTitle } from '../utils/agentEvents.js'
 const appearance = inject('appAppearance', ref(defaultAppearance))
 const props = defineProps({ messages: { type: Array, default: () => [] }, streamingMsg: Object, busy: Boolean, canRestore: Boolean })
-const emit = defineEmits(['update:messages', 'edit-message', 'regenerate', 'restore-previous'])
+const emit = defineEmits(['update:messages', 'edit-message', 'regenerate', 'restore-previous', 'approve'])
 const lang = inject('currentLang', ref('zh-CN'))
 const label = (zh, en) => lang.value === 'en-US' ? en : zh
 const preview = inject('imagePreview')
@@ -95,6 +135,18 @@ watch(() => props.messages, messages => { if (editingMessage.value && !messages.
 const ids = new WeakMap()
 let sequence = 0
 function messageKey(msg) { if (!ids.has(msg)) ids.set(msg, ++sequence); return ids.get(msg) }
+const STEP_MARKS = { running: '✦', completed: '✓', failed: '✕', declined: '⊘', cancelled: '■' }
+const stepMark = status => STEP_MARKS[status] || '•'
+const pendingApprovals = msg => msg === props.streamingMsg ? (msg.approvals || []).filter(approval => ['pending', 'sending'].includes(approval.state)) : []
+function parsed(text) { try { return JSON.parse(text) } catch { return text } }
+function pretty(value) {
+  const text = typeof value === 'string' ? value : JSON.stringify(value, null, 2)
+  return text.length > 4000 ? text.slice(0, 4000) + '\n…' : text
+}
+function usageText(usage) {
+  const tokens = `${label('用量', 'Usage')}: ${usage.inputTokens ?? 0} + ${usage.outputTokens ?? 0} tokens`
+  return usage.cost == null ? `${tokens} · ${label('费用未知', 'cost unknown')}` : `${tokens} · ${label('约', 'about')} ${formatCost(usage.cost, usage.currency, lang.value)}`
+}
 const toolName = name => ({ web_search: '联网搜索', web_extractor: '网页提取', code_interpreter: '代码执行', web_search_image: '文字搜图', image_search: '以图搜图' }[name] || name || label('工具', 'Tool'))
 const scrollRef = ref(null)
 const contentRef = ref(null)
@@ -122,7 +174,8 @@ function scheduleScroll() {
   })
 }
 function jumpToLatest() { followLatest.value = true; nextTick(scheduleScroll) }
-watch(() => [props.messages.length, props.streamingMsg?.content, props.streamingMsg?.reasoning, props.streamingMsg?.images?.length, props.streamingMsg?.toolInfo], scheduleScroll, { flush: 'post' })
+watch(() => [props.messages.length, props.streamingMsg?.content, props.streamingMsg?.reasoning, props.streamingMsg?.images?.length, props.streamingMsg?.toolInfo,
+  props.streamingMsg?.steps?.length, props.streamingMsg?.approvals?.length, props.streamingMsg?.videos?.length], scheduleScroll, { flush: 'post' })
 watch(() => props.messages.at(-1), (last, previous) => { if (last !== previous && last?.role === 'user') jumpToLatest() })
 watch(() => props.messages, (messages) => {
   if (undoState.value && !sameMessages(messages, undoState.value.after)) undoState.value = null
@@ -214,6 +267,29 @@ button:disabled { opacity: .35; cursor: not-allowed; }
 .message-files span { font-size: 12px; color: #c9c3d6; }
 .message-sources { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
 .message-sources a { font-size: 12px; color: #d4c1ff; }
+.document-source { font-size: 12px; color: #d4c1ff; cursor: help; }
+.message-videos { display: grid; gap: 10px; margin-top: 12px; }
+.message-videos video { width: 100%; max-height: 360px; border-radius: 10px; background: #000; }
+.agent-steps { list-style: none; margin: 4px 0 10px; padding: 0 0 0 10px; border-left: 2px solid #b6a0e144; display: flex; flex-direction: column; gap: 4px; }
+.agent-step summary { display: flex; gap: 8px; align-items: baseline; cursor: pointer; color: #cfc4e6; font-size: 13px; padding: 3px 0; }
+.agent-step .step-mark { width: 14px; text-align: center; color: #c7b0ff; }
+.agent-step.is-failed .step-mark, .agent-step.is-failed .step-summary { color: #ffb4ad; }
+.agent-step.is-declined .step-mark, .agent-step.is-cancelled .step-mark { color: #aaa3bd; }
+.agent-step.is-running .step-mark { animation: breathe 1.2s infinite; }
+.step-title { color: #eee6fb; }
+.step-summary { color: #b9b1cb; font-size: 12px; }
+.step-body { padding: 4px 0 6px 22px; color: #c9c1da; font-size: 12px; }
+.step-body h5 { margin: 6px 0 2px; font-size: 12px; font-weight: 500; color: #ddd3ef; }
+.step-body pre, .approval-card pre { margin: 0; max-height: 220px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; background: #111322; border-radius: 8px; padding: 8px 10px; font: 12px/1.6 Consolas, monospace; }
+.agent-step progress { display: block; width: calc(100% - 22px); height: 4px; margin: 2px 0 4px 22px; accent-color: #c7b0ff; }
+.approval-card { margin: 8px 0 12px; padding: 12px 14px; border: 1px solid #cfb6ff66; border-radius: 12px; background: #2a2142cc; color: #eee6fb; font-size: 13px; display: flex; flex-direction: column; gap: 8px; }
+.approval-card p { margin: 0; color: #d9cfee; }
+.approval-card .approval-error { color: #ffb4ad; }
+.approval-actions { display: flex; gap: 8px; }
+.approval-actions button { border: 1px solid #cfb6ff66; background: #b79ae72a; color: #f2eaff; border-radius: 8px; padding: 6px 14px; cursor: pointer; }
+.approval-actions button:last-child { background: transparent; }
+.agent-notice { display: block; margin-top: 6px; color: #ffd9a8; }
+.message-usage { display: block; margin-top: 4px; color: #8f88a3; font-size: 11px; }
 .jump-latest { position: absolute; bottom: 16px; left: 50%; transform: translateX(-50%); border: 1px solid #cfbaff55; background: #29223e; color: #f2eaff; border-radius: 30px; padding: 10px 18px; box-shadow: 0 6px 24px #0006; cursor: pointer; font-size: 12px; }
 .conversation-notice { position: absolute; top: 12px; left: 50%; transform: translateX(-50%); background: #30283f; border: 1px solid #ffffff25; border-radius: 10px; padding: 8px 14px; color: #e7dff1; font-size: 12px; box-shadow: 0 4px 24px #0004; }
 .conversation-notice button { color: #d6bdff; }

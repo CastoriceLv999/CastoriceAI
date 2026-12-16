@@ -9,13 +9,13 @@ export function replayConversation(messages, index, editedText, editedFiles) {
   return { messages: [...messages.slice(0, userIndex), { ...user, content, ...(editedFiles ? { files: editedFiles } : {}) }], userIndex }
 }
 
-export function requestFiles(messages, agent = false) {
+// The last question's attachments, plus the documents attached earlier in the conversation;
+// earlier images are not sent again.
+export function requestFiles(messages) {
   const lastUser = messages.findLast(message => message.role === 'user')
   const files = [...(lastUser?.files || [])]
-  if (!agent) {
-    for (const message of messages) {
-      if (message.role === 'user') files.push(...(message.files || []).filter(file => file.type === 'text'))
-    }
+  for (const message of messages) {
+    if (message.role === 'user') files.push(...(message.files || []).filter(file => file.type === 'text'))
   }
   return [...new Set(files.map(file => file.file_id).filter(Boolean))]
 }
@@ -38,6 +38,7 @@ export function readConversation(storage, key) {
       attachments: Array.isArray(state.attachments) ? state.attachments.filter(file => file && typeof file.file_id === 'string' && typeof file.filename === 'string') : [],
       draft: typeof state.draft === 'string' ? state.draft : '',
       backup: validMessages(state.backup) ? state.backup : null,
+      conversationId: typeof state.conversationId === 'string' ? state.conversationId : null,
       recovered: !!state.streaming,
     }
   } catch {

@@ -1,0 +1,123 @@
+// Agent event protocol v1 (castorice_backend/agent/events.py), served by POST /api/v1/agent.
+// Each Server-Sent Event carries one typed event; applyAgentEvent folds them into the reply
+// message that the conversation shows and saves.
+
+// The tool menu on the Agent page -> tool names for the request (null: the agent chooses).
+export const AGENT_TOOLS = Object.freeze({
+  auto: null,
+  search: ['web_search'],
+  web_extract: ['web_extract'],
+  code: ['run_code'],
+  search_image: ['search_images'],
+  image_search: ['find_similar_image'],
+  documents: ['search_documents'],
+  image_gen: ['generate_image'],
+  video_gen: ['generate_video'],
+})
+
+export const AGENT_TOOL_CHOICES = Object.freeze([
+  ['auto', '智能选择', 'Auto'], ['search', '联网搜索', 'Web search'], ['web_extract', '网页读取', 'Read web pages'],
+  ['code', '代码工具', 'Code'], ['search_image', '文字搜图', 'Image search'], ['image_search', '以图搜图', 'Similar images'],
+  ['documents', '文档检索', 'Documents'], ['image_gen', '生成图片', 'Generate images'], ['video_gen', '生成视频', 'Generate a video'],
+])
+
+const TOOL_TITLES = {
+  web_search: ['联网搜索', 'Web search'], web_extract: ['网页读取', 'Web page reading'], run_code: ['代码运行', 'Code execution'],
+  search_images: ['图片搜索', 'Image search'], find_similar_image: ['以图搜图', 'Similar image search'],
+  search_documents: ['文档检索', 'Document search'], ocr_image: ['图片文字识别', 'Image text recognition'],
+  generate_image: ['图片生成', 'Image generation'], generate_video: ['视频生成', 'Video generation'],
+}
+
+const MAX_SAVED_OUTPUT = 4000
+
+export function toolsFor(choice) {
+  return Object.hasOwn(AGENT_TOOLS, choice) ? AGENT_TOOLS[choice] : null
+}
+
+export function toolTitle(tool, lang = 'zh-CN') {
+  const titles = TOOL_TITLES[tool]
+  return titles ? titles[lang === 'en-US' ? 1 : 0] : tool
+}
+
+export function newAgentReply() {
+  return {
+    id: crypto.randomUUID(), createdAt: Date.now(), role: 'assistant', content: '', reasoning: '',
+    images: [], videos: [], steps: [], citations: [], approvals: [], usage: null, agentError: null,
+    status: 'running', turnId: null, conversationId: null,
+  }
+}
+
+// Large step outputs (search results) stay in the backend's database; the browser keeps a preview.
+function compact(value) {
+  if (value === null || value === undefined) return null
+  const text = typeof value === 'string' ? value : JSON.stringify(value)
+  if (text.length <= MAX_SAVED_OUTPUT) return value
+  return { truncated: true, preview: text.slice(0, MAX_SAVED_OUTPUT) }
+}
+
+export function applyAgentEvent(reply, event) {
+  const step = id => reply.steps.find(item => item.id === id)
+  switch (event.type) {
+    case 'message.start':
+      reply.turnId = event.message_id
+      reply.conversationId = event.conversation_id ?? null
+      break
+    case 'text.delta':
+      reply.content += event.text
+      break
+    case 'reasoning.delta':
+      reply.reasoning += event.text
+      break
+    case 'step.start':
+      reply.steps.push({ id: event.step_id, tool: event.tool, label: event.label, status: 'running', summary: '',
+        input: compact(event.input), output: null, progress: null, detail: '', citations: [], artifacts: [] })
+      break
+    case 'step.progress': {
+      const item = step(event.step_id)
+      if (item) Object.assign(item, { progress: event.progress, detail: event.detail })
+      break
+    }
+    case 'approval.required':
+      reply.approvals.push({ id: event.approval_id, stepId: event.step_id, tool: event.tool,
+        summary: event.arguments_summary, cost: event.cost_estimate ?? null, state: 'pending', error: '' })
+      break
+    case 'citation':
+      reply.citations.push({ id: event.id, sourceType: event.source_type, title: event.title, url: event.url ?? null,
+        fileId: event.file_id ?? null, page: event.page ?? null, quote: event.quote ?? null })
+      break
+    case 'artifact':
+      if (event.kind === 'image') reply.images.push({ url: event.uri, title: event.title, artifactId: event.artifact_id })
+      else if (event.kind === 'video') reply.videos.push({ url: event.uri, title: event.title, artifactId: event.artifact_id })
+      break
+    case 'step.end': {
+      const item = step(event.step_id)
+      if (!item) break
+      Object.assign(item, { status: event.status, summary: event.summary, citations: event.citations, artifacts: event.artifacts,
+        input: event.input == null ? item.input : compact(event.input), output: compact(event.output) })
+      if (event.status === 'completed') item.progress = 1
+      for (const approval of reply.approvals) {
+        if (approval.stepId === event.step_id && ['pending', 'sending'].includes(approval.state)) approval.state = 'expired'
+      }
+      break
+    }
+    case 'usage':
+      reply.usage = { inputTokens: event.input_tokens, outputTokens: event.output_tokens, requests: event.requests,
+        cost: event.cost ?? null, currency: event.currency ?? null }
+      break
+    case 'error':
+      reply.agentError = { code: event.code, message: event.message, retryable: !!event.retryable }
+      break
+    case 'message.end':
+      reply.status = event.status
+      for (const approval of reply.approvals) if (['pending', 'sending'].includes(approval.state)) approval.state = 'expired'
+      break
+  }
+  return reply
+}
+
+export function formatCost(amount, currency, lang = 'zh-CN') {
+  if (amount === null || amount === undefined) return ''
+  const value = amount < 0.01 && amount > 0 ? '<0.01' : amount.toFixed(2)
+  if (currency && currency !== 'CNY') return `${value} ${currency}`
+  return lang === 'en-US' ? `¥${value}` : `${value} 元`
+}

@@ -41,7 +41,7 @@
         </template>
       </div>
       <div v-if="showAgentParams" class="settings-group">
-        <label>{{ t('agentSettings') }}<select :value="agentTool" @change="updateAgentTool" :aria-label="t('agentSettings')"><option value="auto">🔮 {{ t('toolAuto') }}</option><option value="search">🌐 {{ t('toolSearch') }}</option><option value="web_extract">📄 {{ t('toolWebExtract') }}</option><option value="code">💻 {{ t('toolCode') }}</option><option value="search_image">🖼️ {{ t('toolSearchImage') }}</option><option value="image_search">🔎 {{ t('toolImageSearch') }}</option></select></label>
+        <label>{{ t('agentSettings') }}<select :value="agentTool" @change="updateAgentTool" :aria-label="t('agentSettings')"><option value="auto">🔮 {{ t('toolAuto') }}</option><option value="search">🌐 {{ t('toolSearch') }}</option><option value="web_extract">📄 {{ t('toolWebExtract') }}</option><option value="code">💻 {{ t('toolCode') }}</option><option value="search_image">🖼️ {{ t('toolSearchImage') }}</option><option value="image_search">🔎 {{ t('toolImageSearch') }}</option><option value="documents">▧ {{ t('toolDocuments') }}</option><option value="image_gen">🎨 {{ t('toolImageGen') }}</option><option value="video_gen">🎬 {{ t('toolVideoGen') }}</option></select></label>
         <p class="settings-hint">{{ t('descAuto') }}</p><p class="settings-hint">{{ t('agentHint') }}</p>
       </div>
       <p class="settings-hint">{{ t('nextRequest') }}</p>
@@ -112,7 +112,7 @@ const i18n = {
     nextRequest: '参数用于下一次请求，生成中暂不可修改。',
     imageHint: '有图片附件时生效。视觉理解用于看图；OCR 只提取文字。',
     searchHint: '启用后允许模型按需搜索，并非每条消息都会联网。',
-    agentHint: 'Agent 使用流式输出和工具思考模式，无需重复设置。',
+    agentHint: 'Agent 使用流式输出和工具思考模式，无需重复设置。生成图片每个会话首次需确认，生成视频每次都需确认并显示预计费用。',
     opacity: '背景不透明度',
     aiMode: '🛠 AI 输出模式',
     stream: '⚡ 流式输出',
@@ -149,7 +149,10 @@ const i18n = {
     toolCode: '代码解释器',
     toolSearchImage: '文搜图',
     toolImageSearch: '图搜图',
-    descAuto: '根据你的输入自动选择搜索、网页提取、代码或搜图工具',
+    toolDocuments: '文档检索',
+    toolImageGen: '生成图片',
+    toolVideoGen: '生成视频',
+    descAuto: '根据你的输入自动选择搜索、网页读取、代码、搜图、文档检索、图片文字识别或生成工具',
     descSearch: '搜索互联网实时信息',
     descWebExtract: '深度抓取网页内容',
     descCode: '执行代码、计算、绘图',
@@ -163,7 +166,7 @@ const i18n = {
     nextRequest: 'Applies to the next request. Locked while generating.',
     imageHint: 'Applies to image attachments. Vision understands images; OCR extracts text.',
     searchHint: 'Allows the model to search when needed, rather than for every message.',
-    agentHint: 'Agent uses streaming and tool reasoning; no duplicate controls are needed.',
+    agentHint: 'Agent uses streaming and tool reasoning; no duplicate controls are needed. Image generation asks once per conversation; video generation asks every time and shows the estimated cost.',
     opacity: 'Background opacity',
     aiMode: '🛠 AI Output Mode',
     stream: '⚡ Streaming',
@@ -200,7 +203,10 @@ const i18n = {
     toolCode: 'Code Interpreter',
     toolSearchImage: 'Text-to-Image Search',
     toolImageSearch: 'Image-to-Image Search',
-    descAuto: 'Auto-select best tool based on input',
+    toolDocuments: 'Document Search',
+    toolImageGen: 'Generate Images',
+    toolVideoGen: 'Generate a Video',
+    descAuto: 'Auto-select the best tools based on your input',
     descSearch: 'Search internet for real-time info',
     descWebExtract: 'Deep extract web page content',
     descCode: 'Execute code, calculations, plotting',

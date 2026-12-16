@@ -24,7 +24,6 @@ test('regeneration locates the preceding user and excludes later turns', () => {
 test('document context persists across turns while old images are not resent', () => {
   const messages = [{ role: 'user', content: 'doc', files: [{ file_id: 'doc', type: 'text' }, { file_id: 'old-image', type: 'image' }] }, { role: 'user', content: 'follow-up', files: [{ file_id: 'new-image', type: 'image' }] }]
   assert.deepEqual(requestFiles(messages), ['new-image', 'doc'])
-  assert.deepEqual(requestFiles(messages, true), ['new-image'])
 })
 test('refresh restores draft, attachments, backup and interrupted partial output', () => {
   const data = new Map()

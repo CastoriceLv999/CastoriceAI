@@ -5,7 +5,7 @@
       <textarea ref="textarea" v-model="input" class="composer-text" rows="1" :placeholder="placeholder || label('路漫漫其修远兮，吾将上下而求索……', 'The road ahead is long; I will search high and low…')"
         :title="label('Enter 发送 · Shift + Enter 换行', 'Enter to send · Shift + Enter for a new line')"
         :aria-label="label('消息输入框', 'Message input')" :disabled="disabled" @keydown="handleKeydown" @input="resize" />
-      <button v-if="canStop" type="button" class="submit-button stop-button" @click="emit('stop')" :aria-label="label('停止生成', 'Stop generating')" :title="label('停止生成', 'Stop generating')">■</button>
+      <button v-if="canStop && !input.trim()" type="button" class="submit-button stop-button" @click="emit('stop')" :aria-label="label('停止生成', 'Stop generating')" :title="label('停止生成', 'Stop generating')">■</button>
       <button v-else type="submit" class="submit-button" :disabled="disabled || isUploading || !input.trim()" :aria-label="label('发送消息', 'Send message')">➤</button>
     </div>
     <input ref="fileInput" type="file" multiple hidden accept=".pdf,.docx,.xlsx,.xls,.mp4,.webm,.txt,.md,.json,.csv,.py,.js,.ts,.vue,.html,.css,.java,.cpp,.c,.go,.rs,.png,.jpg,.jpeg,.gif,.webp,.bmp" @change="handleFiles" />

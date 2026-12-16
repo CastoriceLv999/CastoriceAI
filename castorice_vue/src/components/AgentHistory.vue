@@ -87,6 +87,7 @@
 
 <script setup>
 import { ref, watch, inject } from 'vue'
+import { AGENT_TOOL_CHOICES } from '../utils/agentEvents.js'
 
 const emit = defineEmits(['load-session', 'clear-session', 'new-session'])
 
@@ -160,7 +161,8 @@ const toolLabel = (tool) => {
     image_gen: t('toolImageGen'),
     vision: t('toolAuto')
   }
-  return map[tool] || tool
+  const choice = AGENT_TOOL_CHOICES.find(item => item[0] === tool)
+  return map[tool] || (choice ? choice[currentLang.value === 'en-US' ? 2 : 1] : tool)
 }
 
 // ==================== 会话状态管理 ====================
@@ -564,4 +566,4 @@ defineExpose({
     gap: 0.3rem;
   }
 }
-</style>
+</style>

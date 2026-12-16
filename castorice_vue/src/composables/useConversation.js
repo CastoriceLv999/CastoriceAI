@@ -1,6 +1,10 @@
 import { ref, watch, onScopeDispose } from 'vue'
 import { checkedResponse, readEvents } from '../utils/stream.js'
 import { readConversation, writeConversation, replayConversation, requestFiles, validMessages } from '../utils/conversation.js'
+import { applyAgentEvent, newAgentReply, toolsFor } from '../utils/agentEvents.js'
+
+// After asking the backend to stop a turn, wait this long for its last events before dropping the connection.
+const CANCEL_GRACE_MS = 5000
 
 export function useConversation({ storageKey, agent = false, settings, storage, fetchImpl = (...args) => fetch(...args) }) {
   let localStore = storage
@@ -10,27 +14,51 @@ export function useConversation({ storageKey, agent = false, settings, storage, 
   const attachments = ref(loaded.attachments)
   const draft = ref(loaded.draft)
   const backup = ref(loaded.backup)
+  const conversationId = ref(loaded.conversationId || null)
   const streamingMsg = ref(null)
   const isBusy = ref(false)
   const saveError = ref(loaded.error || '')
+  const notice = ref('')
   let controller
   let timer
+  let cancelTimer
   function persist() {
     clearTimeout(timer)
     timer = null
     try {
       if (!localStore) throw new Error('Storage unavailable')
-      writeConversation(localStore, storageKey, { messages: messages.value, attachments: attachments.value, draft: draft.value, backup: backup.value, streaming: streamingMsg.value })
+      writeConversation(localStore, storageKey, { messages: messages.value, attachments: attachments.value, draft: draft.value, backup: backup.value, streaming: streamingMsg.value,
+        ...(agent ? { conversationId: conversationId.value } : {}) })
       saveError.value = ''
     } catch { saveError.value = '自动保存失败，请检查浏览器存储空间；当前页面中的对话仍可继续使用。' }
   }
   function scheduleSave() { if (!timer) timer = setTimeout(persist, 250) }
-  watch([messages, attachments, draft, streamingMsg, backup], scheduleSave, { deep: true, flush: 'sync' })
+  watch([messages, attachments, draft, streamingMsg, backup, conversationId], scheduleSave, { deep: true, flush: 'sync' })
   watch(isBusy, busy => { if (!busy) persist() }, { flush: 'sync' })
   if (loaded.recovered) persist()
   const page = typeof window === 'undefined' ? null : window
   page?.addEventListener('pagehide', persist)
   page?.addEventListener('beforeunload', persist)
+
+  const history = () => messages.value.filter(message => !message.isError && !message.isAgentError && !(message.isStopped && !message.content)).map(({ role, content }) => ({ role, content }))
+  const post = (url, body) => fetchImpl(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, ...(body ? { body: JSON.stringify(body) } : {}) })
+
+  // Agent turns use event protocol v1: steps, approvals, citations and artifacts arrive as typed events.
+  async function agentTurn(options, user) {
+    const response = await fetchImpl('/api/v1/agent', {
+      method: 'POST', signal: controller.signal, headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ messages: history(), files: requestFiles(messages.value), tools: toolsFor(user.agentTool || options.tool),
+        thinking: true, lang: options.language === 'en-US' ? 'en-US' : 'zh-CN', ...(conversationId.value ? { conversation_id: conversationId.value } : {}) }),
+    })
+    for await (const event of readEvents(response)) {
+      applyAgentEvent(streamingMsg.value, event)
+      if (event.type === 'message.start' && event.conversation_id) conversationId.value = event.conversation_id
+    }
+    const reply = streamingMsg.value
+    if (reply.status === 'running') throw new Error('回复意外中断，请重试')
+    if (reply.status === 'cancelled') { const error = new Error('cancelled'); error.name = 'AbortError'; throw error }
+    if (reply.status === 'failed') throw new Error(reply.agentError?.message || '回复失败')
+  }
 
   async function generate(text, replay) {
     if (isBusy.value || !text.trim()) return
@@ -46,38 +74,35 @@ export function useConversation({ storageKey, agent = false, settings, storage, 
     const consumed = attachments.value.map(file => file.file_id)
     const user = messages.value.findLast(message => message.role === 'user')
     isBusy.value = true
+    notice.value = ''
     controller = new AbortController()
-    streamingMsg.value = { id: crypto.randomUUID(), createdAt: Date.now(), role: 'assistant', content: '', reasoning: '', images: [], searchResults: [], toolInfo: '', toolCalls: [] }
+    streamingMsg.value = agent ? newAgentReply() : { id: crypto.randomUUID(), createdAt: Date.now(), role: 'assistant', content: '', reasoning: '', images: [], searchResults: [], toolInfo: '', toolCalls: [] }
     persist()
     try {
-      const payload = {
-        ...(options.connection ? { connection: options.connection, model: options.model } : {}),
-        messages: [{ role: 'system', content: options.language === 'en-US' ? 'Answer in English.' : '请用中文回答。' },
-          ...messages.value.filter(message => !message.isError && !message.isAgentError && !(message.isStopped && !message.content)).map(({ role, content }) => ({ role, content }))],
-        files: requestFiles(messages.value, agent),
-        ...(agent ? { tool: user.agentTool || options.tool, thinking: true } : { thinking: options.thinking, image_mode: options.image_mode, enable_search: options.enable_search }),
-      }
-      const response = await fetchImpl(agent ? '/api/agent/stream' : options.stream ? '/api/chat/stream' : '/api/chat', {
-        method: 'POST', signal: controller.signal, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
-      })
-      if (agent || options.stream) {
-        for await (const event of readEvents(response)) {
-          const result = streamingMsg.value
-          result.content += event.content || ''
-          result.reasoning += event.reasoning || ''
-          result.toolInfo += event.tool_info ? event.tool_info + '\n' : ''
-          if (event.images) result.images.push(...event.images)
-          if (event.search_results) result.searchResults = event.search_results
-          if (event.tool_name) result.toolName = event.tool_name
-          if (event.tool_calling !== undefined) result.isToolCalling = event.tool_calling
-          if (event.tool_name && event.tool_calling === false && !result.toolCalls.some(tool => tool.tool === event.tool_name)) result.toolCalls.push({ tool: event.tool_name, status: 'done' })
+      if (agent) await agentTurn(options, user)
+      else {
+        const payload = {
+          ...(options.connection ? { connection: options.connection, model: options.model } : {}),
+          messages: [{ role: 'system', content: options.language === 'en-US' ? 'Answer in English.' : '请用中文回答。' }, ...history()],
+          files: requestFiles(messages.value), thinking: options.thinking, image_mode: options.image_mode, enable_search: options.enable_search,
         }
-      } else {
-        await checkedResponse(response)
-        Object.assign(streamingMsg.value, await response.json())
+        const response = await fetchImpl(options.stream ? '/api/chat/stream' : '/api/chat', {
+          method: 'POST', signal: controller.signal, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
+        })
+        if (options.stream) {
+          for await (const event of readEvents(response)) {
+            const result = streamingMsg.value
+            result.content += event.content || ''
+            result.reasoning += event.reasoning || ''
+          }
+        } else {
+          await checkedResponse(response)
+          Object.assign(streamingMsg.value, await response.json())
+        }
       }
-      if (!streamingMsg.value.content.trim() && !streamingMsg.value.images.length) throw new Error('模型未返回有效内容，请重试')
-      messages.value.push({ ...streamingMsg.value, isToolCalling: false })
+      const reply = streamingMsg.value
+      if (!reply.content.trim() && !reply.images.length && !reply.videos?.length && !reply.agentError) throw new Error('模型未返回有效内容，请重试')
+      messages.value.push({ ...reply, isToolCalling: false })
       if (!replay) attachments.value = attachments.value.filter(file => !consumed.includes(file.file_id))
     } catch (error) {
       const stopped = error.name === 'AbortError'
@@ -86,12 +111,47 @@ export function useConversation({ storageKey, agent = false, settings, storage, 
         content: stopped ? partial.content || (options.language === 'en-US' ? 'Generation stopped.' : '已停止生成。') : `${partial.content ? partial.content + '\n\n' : ''}请求失败：${error.message}` })
       if (!replay && !stopped && !draft.value) draft.value = text
     } finally {
+      clearTimeout(cancelTimer)
       streamingMsg.value = null
       controller = null
       isBusy.value = false
     }
   }
-  function send(text) { return generate(text) }
+  // While an agent turn runs, a new message steers it: it reaches the model before its next request.
+  async function steer(text) {
+    const turnId = streamingMsg.value?.turnId
+    let queued = false
+    if (turnId) {
+      try {
+        const response = await checkedResponse(await post(`/api/v1/agent/${turnId}/steer`, { text }))
+        queued = (await response.json()).queued === true
+      } catch {}
+    }
+    if (queued && streamingMsg.value?.turnId === turnId) {
+      messages.value.push({ id: crypto.randomUUID(), createdAt: Date.now(), role: 'user', content: text, files: [], steered: true })
+      return true
+    }
+    if (!draft.value) draft.value = text
+    notice.value = '这一轮已无法追加消息，回复结束后请重新发送。'
+    return false
+  }
+  function send(text) {
+    if (agent && isBusy.value) return text.trim() ? steer(text.trim()) : undefined
+    return generate(text)
+  }
+  async function decide(approvalId, approved) {
+    const reply = streamingMsg.value
+    const approval = reply?.approvals?.find(item => item.id === approvalId)
+    if (!reply?.turnId || approval?.state !== 'pending') return
+    approval.state = 'sending'
+    approval.error = ''
+    try {
+      await checkedResponse(await post(`/api/v1/agent/${reply.turnId}/approvals/${approvalId}`, { approved }))
+      if (approval.state === 'sending') approval.state = approved ? 'approved' : 'declined'
+    } catch (error) {
+      if (approval.state === 'sending') { approval.state = 'pending'; approval.error = error.message }
+    }
+  }
   function editMessage({ index, text, files }) { if (!isBusy.value) return generate(text, replayConversation(messages.value, index, text, files)) }
   function regenerate(index) {
     if (isBusy.value) return
@@ -107,10 +167,23 @@ export function useConversation({ storageKey, agent = false, settings, storage, 
     attachments.value = []
     draft.value = ''
     backup.value = null
+    conversationId.value = null
     persist()
   }
   function clear() { loadSession([]) }
-  function stop() { controller?.abort() }
-  onScopeDispose(() => { persist(); stop(); clearTimeout(timer); page?.removeEventListener('pagehide', persist); page?.removeEventListener('beforeunload', persist) })
-  return { messages, attachments, draft, backup, streamingMsg, isBusy, saveError, send, editMessage, regenerate, restorePrevious, loadSession, clear, stop, persist }
+  // An agent turn is asked to stop, so the backend closes its steps; the connection is dropped if it does not end soon.
+  async function stop() {
+    const turnId = agent ? streamingMsg.value?.turnId : null
+    const current = controller
+    if (turnId && current) {
+      try {
+        await checkedResponse(await post(`/api/v1/agent/${turnId}/cancel`))
+        cancelTimer = setTimeout(() => current.abort(), CANCEL_GRACE_MS)
+        return
+      } catch {}
+    }
+    current?.abort()
+  }
+  onScopeDispose(() => { persist(); controller?.abort(); clearTimeout(timer); clearTimeout(cancelTimer); page?.removeEventListener('pagehide', persist); page?.removeEventListener('beforeunload', persist) })
+  return { messages, attachments, draft, backup, streamingMsg, isBusy, saveError, notice, conversationId, send, steer, decide, editMessage, regenerate, restorePrevious, loadSession, clear, stop, persist }
 }

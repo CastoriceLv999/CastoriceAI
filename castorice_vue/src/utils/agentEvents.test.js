@@ -1,0 +1,65 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { applyAgentEvent, formatCost, newAgentReply, toolsFor, toolTitle } from './agentEvents.js'
+
+const apply = (reply, ...events) => { for (const event of events) applyAgentEvent(reply, event); return reply }
+
+test('steps, progress, citations, artifacts and usage fold into the reply', () => {
+  const reply = apply(newAgentReply(),
+    { type: 'message.start', message_id: 'msg_1', protocol: 1, conversation_id: 'conv_1' },
+    { type: 'reasoning.delta', text: 'Thinking.' },
+    { type: 'step.start', step_id: 'call_1', tool: 'generate_video', label: '正在生成视频', input: { prompt: 'sea' } },
+    { type: 'step.progress', step_id: 'call_1', progress: 0.4, detail: '正在生成，已用时 60 秒' },
+    { type: 'citation', id: 'c1', source_type: 'document', title: 'report.pdf', file_id: 'doc1', page: 3, quote: 'Revenue grew.' },
+    { type: 'artifact', artifact_id: 'a1', kind: 'video', uri: '/uploads/video_1.mp4', title: 'sea' },
+    { type: 'artifact', artifact_id: 'a2', kind: 'image', uri: '/uploads/image_1.png', title: 'frame' },
+    { type: 'step.end', step_id: 'call_1', status: 'completed', summary: '已生成 5 秒视频', citations: ['c1'], artifacts: ['a1', 'a2'], output: { video: '/uploads/video_1.mp4' } },
+    { type: 'text.delta', text: 'Here it is.' },
+    { type: 'usage', input_tokens: 100, output_tokens: 20, cost: 3.61, currency: 'CNY', requests: 2 },
+    { type: 'message.end', message_id: 'msg_1', status: 'completed' })
+  assert.equal(reply.turnId, 'msg_1')
+  assert.equal(reply.conversationId, 'conv_1')
+  assert.equal(reply.reasoning, 'Thinking.')
+  assert.equal(reply.content, 'Here it is.')
+  assert.deepEqual(reply.steps[0], { id: 'call_1', tool: 'generate_video', label: '正在生成视频', status: 'completed', summary: '已生成 5 秒视频',
+    input: { prompt: 'sea' }, output: { video: '/uploads/video_1.mp4' }, progress: 1, detail: '正在生成，已用时 60 秒', citations: ['c1'], artifacts: ['a1', 'a2'] })
+  assert.deepEqual(reply.citations[0], { id: 'c1', sourceType: 'document', title: 'report.pdf', url: null, fileId: 'doc1', page: 3, quote: 'Revenue grew.' })
+  assert.deepEqual(reply.videos.map(video => video.url), ['/uploads/video_1.mp4'])
+  assert.deepEqual(reply.images.map(image => image.url), ['/uploads/image_1.png'])
+  assert.deepEqual(reply.usage, { inputTokens: 100, outputTokens: 20, requests: 2, cost: 3.61, currency: 'CNY' })
+  assert.equal(reply.status, 'completed')
+})
+
+test('unanswered approvals expire with their step and errors are kept', () => {
+  const reply = apply(newAgentReply(),
+    { type: 'step.start', step_id: 'call_1', tool: 'generate_image', label: '正在生成图片' },
+    { type: 'approval.required', approval_id: 'apr_1', step_id: 'call_1', tool: 'generate_image', arguments_summary: '{"n":1}', cost_estimate: { amount: 0.25, currency: 'CNY' } })
+  assert.equal(reply.approvals[0].state, 'pending')
+  assert.deepEqual(reply.approvals[0].cost, { amount: 0.25, currency: 'CNY' })
+  apply(reply, { type: 'step.end', step_id: 'call_1', status: 'declined', summary: '已拒绝执行此步骤', citations: [], artifacts: [] },
+    { type: 'error', code: 'budget_exceeded', message: '本轮费用已达到上限（10.00 CNY）。', retryable: false },
+    { type: 'message.end', message_id: 'msg_1', status: 'incomplete' })
+  assert.equal(reply.approvals[0].state, 'expired')
+  assert.equal(reply.steps[0].status, 'declined')
+  assert.equal(reply.agentError.code, 'budget_exceeded')
+  assert.equal(reply.status, 'incomplete')
+})
+
+test('large step output keeps only a preview', () => {
+  const reply = apply(newAgentReply(), { type: 'step.start', step_id: 's1', tool: 'web_search', label: '正在联网搜索' },
+    { type: 'step.end', step_id: 's1', status: 'completed', summary: 'done', citations: [], artifacts: [], output: 'x'.repeat(10000) })
+  assert.equal(reply.steps[0].output.truncated, true)
+  assert.equal(reply.steps[0].output.preview.length, 4000)
+})
+
+test('tool menu, titles and costs', () => {
+  assert.equal(toolsFor('auto'), null)
+  assert.deepEqual(toolsFor('search'), ['web_search'])
+  assert.deepEqual(toolsFor('video_gen'), ['generate_video'])
+  assert.equal(toolsFor('unknown'), null)
+  assert.equal(toolTitle('search_documents'), '文档检索')
+  assert.equal(toolTitle('generate_image', 'en-US'), 'Image generation')
+  assert.equal(formatCost(3.6, 'CNY'), '3.60 元')
+  assert.equal(formatCost(0.004, 'CNY', 'en-US'), '¥<0.01')
+  assert.equal(formatCost(null, null), '')
+})

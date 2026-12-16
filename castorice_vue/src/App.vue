@@ -114,9 +114,9 @@
       <TitleHeader page-type="agent" />
       <div class="main-layout" >
         <main class="content">
-          <div class="chat-quick-options"><label>工具<select v-model="agentTool" :disabled="agentBusy"><option value="auto">智能选择</option><option value="search">联网搜索</option><option value="web_extract">网页读取</option><option value="code">代码工具</option><option value="search_image">文字搜图</option><option value="image_search">以图搜图</option></select></label><ModelSwitcher :module="['search_image','image_search'].includes(agentTool)?agentTool:'agent'" :disabled="agentBusy" @settings="settingsOpen=true" /></div>
+          <div class="chat-quick-options"><label>{{ currentLang === 'en-US' ? 'Tools' : '工具' }}<select v-model="agentTool" :disabled="agentBusy"><option v-for="choice in AGENT_TOOL_CHOICES" :key="choice[0]" :value="choice[0]">{{ currentLang === 'en-US' ? choice[2] : choice[1] }}</option></select></label><ModelSwitcher module="agent" :disabled="agentBusy" @settings="settingsOpen=true" /></div>
           <AgentStudio
-            :external-disabled="application.pendingRoutes[['search_image','image_search'].includes(agentTool)?agentTool:'agent']"
+            :external-disabled="application.pendingRoutes.agent"
             :agentTool="agentTool"
             ref="agentStudioRef"
             @session-update="onAgentSessionUpdate"
@@ -209,6 +209,7 @@ import VideoStudio from './components/VideoStudio.vue'
 import StudioHistory from './components/StudioHistory.vue'
 import ImagePreview from './components/ImagePreview.vue'
 import AgentStudio from './components/AgentStudio.vue'
+import { AGENT_TOOL_CHOICES } from './utils/agentEvents.js'
 import AgentHistory from './components/AgentHistory.vue'
 
 const preferences = usePreferences()
