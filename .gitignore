@@ -5,6 +5,8 @@ __pycache__/
 .env
 castorice_backend/uploads/
 castorice_backend/upload_index.json
+castorice_backend/castorice.db
+castorice_backend/castorice.db-*
 castorice_backend/chroma_db/
 verification-chat.png
 .dev-logs/
