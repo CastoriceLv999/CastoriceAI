@@ -17,6 +17,10 @@ export const AGENT_TOOLS = Object.freeze({
   video_gen: ['generate_video'],
 })
 
+// Choices whose tools run on DashScope's servers, inside a DashScope model's response. An Agent on a
+// local (Ollama) model cannot use them; its web search goes through DashScope instead.
+export const CLOUD_ONLY_CHOICES = Object.freeze(['web_extract', 'code', 'search_image', 'image_search'])
+
 export const AGENT_TOOL_CHOICES = Object.freeze([
   ['auto', '智能选择', 'Auto'], ['search', '联网搜索', 'Web search'], ['web_extract', '网页读取', 'Read web pages'],
   ['code', '代码工具', 'Code'], ['chart', '绘制图表', 'Chart'], ['search_image', '文字搜图', 'Image search'], ['image_search', '以图搜图', 'Similar images'],
@@ -35,6 +39,16 @@ const MAX_SAVED_OUTPUT = 4000
 
 export function toolsFor(choice) {
   return Object.hasOwn(AGENT_TOOLS, choice) ? AGENT_TOOLS[choice] : null
+}
+
+export function choiceAvailable(choice, localAgent = false) {
+  return !localAgent || !CLOUD_ONLY_CHOICES.includes(choice)
+}
+
+// Whether the settings (GET /api/settings) give the Agent a model on the local Ollama server.
+export function isLocalAgent(config) {
+  const route = config?.modules?.agent
+  return config?.connections?.find(connection => connection.id === route?.connection)?.provider === 'ollama'
 }
 
 export function toolTitle(tool, lang = 'zh-CN') {

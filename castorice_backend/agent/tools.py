@@ -16,6 +16,7 @@ module does not import Pydantic AI, so tool code does not depend on the engine.
 """
 from __future__ import annotations
 
+import re
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from decimal import Decimal
@@ -53,6 +54,10 @@ class ToolContext(Protocol):
 
     async def progress(self, progress: float | None = None, detail: str = '') -> None:
         """Report progress on the step timeline (`step.progress`)."""
+
+    def charge(self, amount: Decimal) -> None:
+        """Record money the tool has spent, in CNY like the prices. It counts toward the turn's cost
+        and the cost caps whether or not the tool then succeeds, and replaces the tool's cost estimate."""
 
 
 class ToolError(Exception):
@@ -117,7 +122,8 @@ class ToolSpec:
     render: Renderer | None = None
     estimate_cost: Callable[[Any], CostEstimate | None] | None = None
     """The cost of one call with these arguments. Shown when asking for approval, checked against the
-    cost caps before the call, and added to the turn's cost after it succeeds."""
+    cost caps before the call, and added to the turn's cost after it succeeds, unless the handler
+    reported what it actually spent with `context.charge()`."""
     timeout: float | None = None
     """Overrides the turn's tool timeout for this function tool."""
     requires: tuple[str, ...] = ()
@@ -204,19 +210,35 @@ def _site(url: str) -> str:
     return urlsplit(url).netloc or url
 
 
-def _web_sources(entries: Any) -> tuple[Source, ...]:
-    """web_search lists what it read as `action.sources`: [{"type": "url", "url": ...}], sometimes with a title."""
+_PAGE_NUMBER = re.compile(r'\d{5,}')
+
+
+def _page_key(url: str) -> str:
+    """Search results sometimes list one page twice, with different junk in its query string. A path
+    that holds a long number, such as an article id, names its page, so the query string is left out.
+    Other links are one page only when identical: on sites such as `baijiahao.baidu.com/s?id=...` the
+    query string is what tells the articles apart."""
+    parts = urlsplit(url)
+    return parts.netloc.lower() + parts.path if _PAGE_NUMBER.search(parts.path) else url
+
+
+def web_sources(entries: Any) -> tuple[Source, ...]:
+    """web_search lists what it read as `action.sources`: [{"type": "url", "url": ...}], sometimes with a title.
+    Links to the same page (`_page_key`) become one source, which keeps the shortest of them."""
     sources: dict[str, Source] = {}
     for entry in entries if isinstance(entries, list) else []:
         url = entry.get('url') if isinstance(entry, dict) else entry if isinstance(entry, str) else None
-        if url and url not in sources:
-            title = entry.get('title') if isinstance(entry, dict) else None
-            sources[url] = Source('web', title=title or _site(url), url=url)
+        if not isinstance(url, str) or not url:
+            continue
+        title = entry.get('title') if isinstance(entry, dict) else None
+        known = sources.get(key := _page_key(url))
+        if known is None or len(url) < len(known.url):
+            sources[key] = Source('web', title=title or (known.title if known else _site(url)), url=url)
     return tuple(sources.values())
 
 
 def _render_web_search(output: Any, arguments: Mapping[str, Any], lang: str) -> Rendered:
-    sources = _web_sources(output)
+    sources = web_sources(output)
     summary = text(lang, 'web_search.found', count=len(sources)) if sources else text(lang, 'web_search.none')
     return Rendered(summary, sources=sources, output=output)
 

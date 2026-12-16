@@ -107,7 +107,7 @@ def settings_router(config, assets, invalidate):
         return {'status': 'running', 'data_directory': str(config.path.parent),
                 'files': sum(1 for p in config.path.parent.rglob('*') if p.is_file()),
                 'bytes': sum(p.stat().st_size for p in config.path.parent.rglob('*') if p.is_file()),
-                'agent_engine': 'Pydantic AI：百炼内置工具与本机工具（文档检索、OCR、生图、生视频），Codex 未接入', 'cloud_fallback': False}
+                'agent_engine': 'Pydantic AI：百炼模型或本机 Ollama 模型（联网搜索经百炼）；本机工具（文档检索、OCR、生图、生视频、图表）；Codex 未接入', 'cloud_fallback': False}
 
     @router.post('/clear-index')
     async def clear_index(request: Request):

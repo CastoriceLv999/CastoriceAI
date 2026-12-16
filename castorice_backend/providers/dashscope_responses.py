@@ -146,6 +146,9 @@ class DashScopeResponsesSettings(ModelSettings, total=False):
 class DashScopeResponsesModel(Model):
     """A Pydantic AI model that calls the DashScope Responses API directly over HTTP."""
 
+    service_name: ClassVar[str] = 'DashScope'
+    """Names the service in error messages."""
+
     unsupported_settings: ClassVar[frozenset[Any]] = frozenset(
         {
             'top_k',
@@ -226,13 +229,13 @@ class DashScopeResponsesModel(Model):
                     self._url, json=body, headers=self._headers(settings), timeout=self._timeout(settings)
                 )
             except httpx.HTTPError as exc:
-                raise ModelAPIError(self._model_name, f'DashScope request failed: {exc}') from exc
+                raise ModelAPIError(self._model_name, f'{self.service_name} request failed: {exc}') from exc
             if response.status_code >= 400:
                 raise ModelHTTPError(response.status_code, self._model_name, _error_body(response.content))
             try:
                 data = response.json()
             except ValueError as exc:
-                raise UnexpectedModelBehavior('DashScope returned a response that is not JSON.') from exc
+                raise UnexpectedModelBehavior(f'{self.service_name} returned a response that is not JSON.') from exc
         return self._process_response(data)
 
     @asynccontextmanager
@@ -258,7 +261,7 @@ class DashScopeResponsesModel(Model):
             try:
                 response = await client.send(request, stream=True)
             except httpx.HTTPError as exc:
-                raise ModelAPIError(self._model_name, f'DashScope request failed: {exc}') from exc
+                raise ModelAPIError(self._model_name, f'{self.service_name} request failed: {exc}') from exc
             try:
                 if response.status_code >= 400:
                     raise ModelHTTPError(response.status_code, self._model_name, _error_body(await response.aread()))
@@ -266,7 +269,7 @@ class DashScopeResponsesModel(Model):
                     model_request_parameters=model_request_parameters,
                     _model_name=self._model_name,
                     _provider_url=self._base_url,
-                    _events=_iter_sse(response, self._model_name),
+                    _events=_iter_sse(response, self._model_name, self.service_name),
                     _close=response.aclose,
                 )
             finally:
@@ -784,7 +787,7 @@ def _error_body(content: bytes) -> Any:
         return content.decode('utf-8', errors='replace')
 
 
-async def _iter_sse(response: httpx.Response, model_name: str) -> AsyncIterator[dict[str, Any]]:
+async def _iter_sse(response: httpx.Response, model_name: str, service: str = 'DashScope') -> AsyncIterator[dict[str, Any]]:
     """Parse a Server-Sent Events body into JSON payloads, stopping at `[DONE]`."""
     data_lines: list[str] = []
 
@@ -792,9 +795,9 @@ async def _iter_sse(response: httpx.Response, model_name: str) -> AsyncIterator[
         try:
             event = json.loads(payload)
         except ValueError as exc:
-            raise UnexpectedModelBehavior(f'DashScope sent an event that is not JSON: {payload[:200]!r}') from exc
+            raise UnexpectedModelBehavior(f'{service} sent an event that is not JSON: {payload[:200]!r}') from exc
         if not isinstance(event, dict):
-            raise UnexpectedModelBehavior(f'DashScope sent an unexpected event: {payload[:200]!r}')
+            raise UnexpectedModelBehavior(f'{service} sent an unexpected event: {payload[:200]!r}')
         return event
 
     try:
@@ -815,4 +818,4 @@ async def _iter_sse(response: httpx.Response, model_name: str) -> AsyncIterator[
         if data_lines and (payload := '\n'.join(data_lines)).strip() != '[DONE]':
             yield decode(payload)
     except httpx.HTTPError as exc:
-        raise ModelAPIError(model_name, f'DashScope stream failed: {exc}') from exc
+        raise ModelAPIError(model_name, f'{service} stream failed: {exc}') from exc

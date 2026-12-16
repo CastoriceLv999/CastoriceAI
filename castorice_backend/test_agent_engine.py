@@ -7,6 +7,7 @@ cancellation, tool failure, approval denial and each tool with a mocked model.
 import asyncio
 import json
 import unittest
+from datetime import date
 from decimal import Decimal
 
 from fastapi import FastAPI
@@ -556,7 +557,7 @@ class ApiTests(unittest.TestCase):
                 events = parse_sse(''.join(response.iter_text()))
         self.assertEqual(kinds(events), ['message.start', 'text.delta', 'usage', 'message.end'])
         body = fake.requests[0]['body']
-        self.assertEqual((body['model'], body['instructions']), ('qwen4-35b-a3b', 'Be brief.'))
+        self.assertEqual((body['model'], body['instructions']), ('qwen4-35b-a3b', f'Be brief.\n\n今天是 {date.today().isoformat()}。'))
         self.assertNotIn('tools', body)
 
     def test_bad_requests(self):

@@ -13,7 +13,8 @@ answers or one of these controls stops it:
 - Budget: the turn stops before a model request once its cost has reached `turn_cost_cap`, or the
   day's cost has reached `daily_cost_cap`. Token costs count when the model's prices are known
   (agent/pricing.py); a paid function tool counts its cost estimate once it succeeds, and does not
-  run at all if the estimate exceeds what the caps leave.
+  run at all if the estimate exceeds what the caps leave. A tool that reports what it actually
+  spent (`ToolContext.charge`, such as the web search of a local model) counts that instead.
 - Cancellation: `cancel()` stops the model stream and pending tools.
 - Steering: `steer(text)` adds a user message to the next model request. If the model has just
   answered, the message starts one more request. Once no request can follow (the last step is
@@ -69,6 +70,7 @@ from pydantic_ai.usage import RequestUsage, UsageLimits
 from pydantic_core import to_jsonable_python
 
 from providers.dashscope_responses import DEFAULT_BASE_URL, DashScopeBuiltinTool, DashScopeResponsesModel
+from providers.ollama_responses import DEFAULT_OLLAMA_URL, OllamaResponsesModel
 
 from . import events as ev
 from .text import language, text
@@ -79,6 +81,8 @@ logger = logging.getLogger(__name__)
 
 MAX_REASON_LENGTH = 300
 MAX_SUMMARY_ARGUMENTS = 500
+# Ollama's answer when a request does not fit the model's context window (checked with 0.40.22).
+_CONTEXT_FULL = re.compile(r'request \((\d+) tokens\) exceeds the available context size \((\d+) tokens\)')
 
 
 @dataclass(frozen=True)
@@ -136,9 +140,13 @@ class _ToolContext:
     message_id: str
     attachments: Sequence[Attachment]
     _run: RunContext[Any]
+    charged: Decimal | None = None
 
     async def progress(self, progress: float | None = None, detail: str = '') -> None:
         await self._run.emit(CastoriceStepProgress(progress=progress, detail=detail))
+
+    def charge(self, amount: Decimal) -> None:
+        self.charged = (self.charged or Decimal(0)) + amount
 
 
 @dataclass
@@ -424,8 +432,13 @@ class Turn:
             seconds = spec.timeout or self._limits.tool_timeout
             context = _ToolContext(call_id, self._lang, self.message_id, self._attachments, ctx)
             try:
-                async with asyncio.timeout(seconds):
-                    output = await spec.handler(context, parsed)
+                try:
+                    async with asyncio.timeout(seconds):
+                        output = await spec.handler(context, parsed)
+                finally:
+                    # Money a tool reports spending counts even if it then fails or is cancelled.
+                    if context.charged is not None:
+                        self._usage.tool_cost += context.charged
             except ModelRetry:
                 raise
             except TimeoutError:
@@ -436,7 +449,7 @@ class Turn:
                 reason = str(exc) or type(exc).__name__
             else:
                 self._failures.pop(spec.name, None)
-                if estimate is not None:
+                if estimate is not None and context.charged is None:
                     self._usage.tool_cost += estimate.amount
                 self._rendered[call_id] = spec.rendered(output, parsed.model_dump(mode='json'), self._lang)
                 return output
@@ -598,7 +611,10 @@ class Turn:
         if isinstance(exc, ModelHTTPError):
             code = 'rate_limited' if exc.status_code == 429 else 'model_error'
             retryable = exc.status_code in (408, 409, 429) or exc.status_code >= 500
-            return 'failed', ev.Error(code=code, message=_http_error_message(exc), retryable=retryable)
+            message = _http_error_message(exc)
+            if full := _CONTEXT_FULL.search(message):
+                message = text(lang, 'turn.context_full', needed=full.group(1), size=full.group(2))
+            return 'failed', ev.Error(code=code, message=message, retryable=retryable)
         if isinstance(exc, ModelAPIError):
             return 'failed', ev.Error(code='model_error', message=_message(exc), retryable=True)
         if isinstance(exc, UnexpectedModelBehavior):
@@ -643,7 +659,13 @@ class Turn:
 
 
 def build_model(route: Mapping[str, Any]) -> DashScopeResponsesModel:
-    """The model for a settings route: {'model', 'api_key', 'base_url'} from Configuration.runtime()."""
+    """The model for a settings route from Configuration.runtime(): {'provider', 'model', 'api_key', 'base_url'}.
+
+    An Ollama route may also say whether the model can think ('can_think'), from Ollama's /api/show.
+    """
+    if route.get('provider') == 'ollama':
+        return OllamaResponsesModel(route['model'], base_url=route.get('base_url') or DEFAULT_OLLAMA_URL,
+                                    can_think=route.get('can_think', True))
     return DashScopeResponsesModel(route['model'], api_key=route.get('api_key') or '',
                                    base_url=route.get('base_url') or DEFAULT_BASE_URL)
 

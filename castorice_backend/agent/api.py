@@ -13,6 +13,10 @@ DELETE /api/v1/conversations/{conversation_id}
 
 The `message_id` and `conversation_id` come from the turn's `message.start` event. Turns are
 stored in SQLite (storage/) as they stream.
+
+The Agent model is a DashScope model or a model on the local Ollama server, as the settings choose.
+A local model gets `local_registry`: the same tools without DashScope's built-in ones, plus a web
+search that sends each query to DashScope (agent/web_search.py). Its tokens cost nothing.
 """
 from __future__ import annotations
 
@@ -21,24 +25,27 @@ import logging
 import mimetypes
 import uuid
 from collections import OrderedDict
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from datetime import datetime
 from decimal import Decimal
 from typing import Any, Literal
 
 import anyio
+import httpx
 from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from .events import EVENT_TYPES, PROTOCOL_VERSION, encode_sse, event_schema
-from .pricing import price_for
-from .tools import Attachment, ToolRegistry, default_registry
+from .pricing import ModelPrice, price_for
+from .tools import Attachment, ToolRegistry, ToolSpec, default_registry
 
 logger = logging.getLogger(__name__)
 
 MAX_CONVERSATIONS = 200
 MAX_FILES = 20
+LOCAL_PRICE = ModelPrice(Decimal(0), Decimal(0))
+"""A model on this computer: its tokens are free; paid tools still count."""
 
 
 class TurnRequest(BaseModel):
@@ -69,16 +76,23 @@ def agent_router(
     *,
     instructions: str | None = None,
     registry: ToolRegistry | None = None,
+    local_registry: ToolRegistry | None = None,
     model_factory: Callable[[Mapping[str, Any]], Any] | None = None,
     log: Any = None,
     budget: Callable[[], Mapping[str, Any]] | None = None,
+    inspect_local: Callable[[Mapping[str, Any]], Awaitable[list[str]]] | None = None,
 ) -> APIRouter:
     """`runtime` is Configuration.runtime; `file_store` is the upload index in main.py.
 
-    `log` (storage.AgentLog) stores the turns; `budget` returns the cost caps from the settings,
-    {'turn_cost_cap': CNY, 'daily_cost_cap': CNY}, where 0 means no cap.
+    `registry` holds the tools for DashScope models and `local_registry` those for local models
+    (by default `registry` without DashScope's built-in tools). `log` (storage.AgentLog) stores the
+    turns; `budget` returns the cost caps from the settings, {'turn_cost_cap': CNY,
+    'daily_cost_cap': CNY}, where 0 means no cap. `inspect_local` returns what a local model can do
+    (Ollama's /api/show capabilities); tests replace it.
     """
     registry = registry or default_registry()
+    local_registry = local_registry or ToolRegistry(tool for tool in registry if tool.native is None)
+    inspect_local = inspect_local or ollama_capabilities
     router = APIRouter(prefix='/api/v1/agent')
     turns: dict[str, Any] = {}
     approved_tools: OrderedDict[str, set[str]] = OrderedDict()
@@ -111,22 +125,26 @@ def agent_router(
         engine = await asyncio.to_thread(_load_engine)
         prompt, history = _split_messages(req.messages)
         attachments, images = _load_files(req.files, file_store)
-        try:
-            tools = registry.select(req.tools, has_image=bool(images),
-                                    has_document=any(item.kind == 'document' for item in attachments))
-        except KeyError as exc:
-            raise HTTPException(400, f'未知工具：{exc.args[0]}') from exc
-        except ValueError as exc:
-            raise HTTPException(400, '所选工具需要先上传文档' if exc.args[0] == 'document' else '所选工具需要先上传图片') from exc
-        route = runtime('agent')
-        if not route.get('api_key'):
+        route = dict(runtime('agent'))
+        local = route.get('provider') == 'ollama'
+        tools = _select_tools(local_registry if local else registry, req.tools, attachments,
+                              cloud_registry=registry if local else None)
+        thinking = req.thinking
+        if local:
+            capabilities = await inspect_local(route)
+            _check_local_model(route.get('model'), capabilities, tools)
+            if capabilities and 'vision' not in capabilities:
+                images = []  # The model still sees the file list, so it can read the image with OCR.
+            route['can_think'] = not capabilities or 'thinking' in capabilities
+            thinking = thinking and route['can_think']
+        elif not route.get('api_key'):
             raise HTTPException(400, '未配置 API Key，请在设置中填写')
         model = (model_factory or engine.build_model)(route)
         conversation_id = req.conversation_id or f'conv_{uuid.uuid4().hex}'
         turn = engine.Turn(model, prompt, images=images, attachments=attachments, history=history, tools=tools,
-                           instructions=instructions, thinking=req.thinking, lang=req.lang, limits=limits(engine),
-                           price=price_for(route.get('model')), approved_tools=conversation_approvals(conversation_id),
-                           conversation_id=conversation_id)
+                           instructions=_dated(instructions), thinking=thinking, lang=req.lang, limits=limits(engine),
+                           price=LOCAL_PRICE if local else price_for(route.get('model')),
+                           approved_tools=conversation_approvals(conversation_id), conversation_id=conversation_id)
         record = _safely(lambda: log.start_turn(conversation_id=conversation_id, message_id=turn.message_id, prompt=prompt,
                                                 files=[item.file_id for item in attachments], model=route.get('model'))) if log else None
 
@@ -172,7 +190,8 @@ def agent_router(
     async def protocol(lang: Literal['zh-CN', 'en-US'] = 'zh-CN') -> dict[str, Any]:
         tools = [{'name': tool.name, 'label': tool.label(lang), 'title': tool.title(lang), 'risk': tool.risk,
                   'approval': tool.approval, 'default': tool.default, 'needs_image': tool.needs_image,
-                  'needs_document': tool.needs_document, 'requires': list(tool.requires)} for tool in registry]
+                  'needs_document': tool.needs_document, 'requires': list(tool.requires),
+                  'local': local_registry.get(tool.name) is not None} for tool in registry]
         return {'version': PROTOCOL_VERSION, 'events': list(EVENT_TYPES), 'schema': event_schema(), 'tools': tools}
 
     return router
@@ -207,6 +226,59 @@ def _load_engine() -> Any:
     # event loop keeps serving other requests. A plain import keeps PyInstaller aware of the module.
     from . import engine
     return engine
+
+
+async def ollama_capabilities(route: Mapping[str, Any]) -> list[str]:
+    """What a local model can do ('completion', 'tools', 'vision', 'thinking'), from Ollama's /api/show.
+    An empty list means Ollama did not say."""
+    model = route.get('model')
+    try:
+        async with httpx.AsyncClient(timeout=15, trust_env=False) as client:
+            response = await client.post(str(route.get('base_url') or '').rstrip('/') + '/api/show', json={'model': model})
+    except httpx.HTTPError as exc:
+        raise HTTPException(502, '无法连接本机 Ollama，请确认 Ollama 正在运行') from exc
+    if response.status_code == 404:
+        raise HTTPException(400, f'Ollama 中没有模型 {model}，请先下载，或在设置中更换 Agent 模型')
+    if response.status_code >= 400:
+        raise HTTPException(502, f'Ollama 返回 HTTP {response.status_code}，请检查 Ollama 是否正常运行')
+    try:
+        capabilities = response.json().get('capabilities')
+    except (ValueError, AttributeError):
+        return []
+    return [str(item) for item in capabilities] if isinstance(capabilities, list) else []
+
+
+def _dated(instructions: str | None) -> str:
+    """The instructions with today's date. Models do not know it; without it a small local model
+    guessed one when it answered about "today"."""
+    note = f'今天是 {datetime.now().astimezone().date().isoformat()}。'
+    return f'{instructions}\n\n{note}' if instructions else note
+
+
+def _check_local_model(model: Any, capabilities: list[str], tools: list[ToolSpec]) -> None:
+    if not capabilities:
+        return
+    if 'completion' not in capabilities:
+        raise HTTPException(400, f'{model} 不是对话模型，不能用作 Agent；请在设置中更换')
+    if tools and 'tools' not in capabilities:
+        raise HTTPException(400, f'本机模型 {model} 不支持工具调用，不能用作 Agent；请换用支持工具调用的模型，例如 qwen3.5')
+
+
+def _select_tools(registry: ToolRegistry, names: list[str] | None, attachments: list[Attachment], *,
+                  cloud_registry: ToolRegistry | None = None) -> list[ToolSpec]:
+    """The turn's tools. `cloud_registry` is given for a local model, to name the tools it cannot use."""
+    if cloud_registry is not None and names:
+        unavailable = [name for name in names if registry.get(name) is None and cloud_registry.get(name) is not None]
+        if unavailable:
+            titles = '、'.join(cloud_registry.get(name).title('zh-CN') for name in unavailable)  # type: ignore[union-attr]
+            raise HTTPException(400, f'本机模型不能使用：{titles}。请换用其他工具，或在设置中把 Agent 改为百炼模型')
+    try:
+        return registry.select(names, has_image=any(item.kind == 'image' for item in attachments),
+                               has_document=any(item.kind == 'document' for item in attachments))
+    except KeyError as exc:
+        raise HTTPException(400, f'未知工具：{exc.args[0]}') from exc
+    except ValueError as exc:
+        raise HTTPException(400, '所选工具需要先上传文档' if exc.args[0] == 'document' else '所选工具需要先上传图片') from exc
 
 
 def _safely(action: Callable[[], Any]) -> Any:

@@ -12,8 +12,12 @@ from urllib.parse import urlsplit
 
 from fastapi import HTTPException
 
-MODULES = ('chat', 'vision', 'document', 'embedding', 'agent', 'search_image', 'image_search', 'image', 'video')
-DEFAULT_MODELS = dict(zip(MODULES, ('qwen3.8-max', 'qwen3.8-max', 'qwen3.8-max', 'text-embedding-v3', 'qwen3.8-max', 'qwen3.8-max', 'qwen3.8-max', 'qwen-image-3.0', 'wan3.0-video-prime')))
+MODULES = ('chat', 'vision', 'document', 'embedding', 'agent', 'web_search', 'search_image', 'image_search', 'image', 'video')
+DEFAULT_MODELS = dict(zip(MODULES, ('qwen3.8-max', 'qwen3.8-max', 'qwen3.8-max', 'text-embedding-v3', 'qwen3.8-max', 'qwen4-35b-a3b', 'qwen3.8-max', 'qwen3.8-max', 'qwen-image-3.0', 'wan3.0-video-prime')))
+# Modules served only by DashScope's own tools or generation APIs. The agent may also use a model on
+# the local Ollama server; its web searches then go to the 'web_search' model (agent/web_search.py).
+DASHSCOPE_ONLY = ('web_search', 'search_image', 'image_search', 'image', 'video')
+AGENT_PROVIDERS = ('dashscope', 'ollama')
 # Agent cost caps in CNY (agent/pricing.py); 0 means no cap.
 DEFAULT_BUDGET = {'turn_cost_cap': 10.0, 'daily_cost_cap': 50.0}
 MAX_BUDGET = 100_000
@@ -65,10 +69,13 @@ class Configuration:
         if self.path.exists():
             try:
                 loaded = json.loads(self.path.read_text(encoding='utf-8'))
+                defaults = self.value['modules']
                 self.value.update({key: loaded[key] for key in ('revision', 'connections', 'modules') if key in loaded})
+                # Settings saved before a module existed get its default route.
+                self.value['modules'] = {**defaults, **self.value['modules']}
                 self.value['appearance'].update(loaded.get('appearance', {}))
                 self.value['budget'].update({key: value for key, value in loaded.get('budget', {}).items() if key in DEFAULT_BUDGET})
-            except (ValueError, OSError):
+            except (ValueError, OSError, TypeError):
                 raise RuntimeError('设置文件无法读取，请先备份并检查 settings.json')
 
     def public(self):
@@ -127,7 +134,9 @@ class Configuration:
                 if route.get('connection') not in seen or not isinstance(route.get('model'), str) or not route['model'].strip() or len(route['model']) > 160:
                     raise HTTPException(400, f'{name} 的连接或模型无效')
                 provider = next(c['provider'] for c in connections if c['id'] == route['connection'])
-                if name in ('agent', 'search_image', 'image_search', 'image', 'video') and provider != 'dashscope':
+                if name == 'agent' and provider not in AGENT_PROVIDERS:
+                    raise HTTPException(400, 'agent 只能使用百炼或本机 Ollama 连接')
+                if name in DASHSCOPE_ONLY and provider != 'dashscope':
                     raise HTTPException(400, f'{name} 当前仅接入百炼工具或生成服务；不能仅改模型名称代替接入')
             appearance = dict(self.value['appearance'])
             appearance.update({k: v for k, v in incoming.get('appearance', {}).items() if k in appearance})

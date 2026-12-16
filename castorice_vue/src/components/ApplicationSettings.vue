@@ -10,7 +10,7 @@
             <div v-if="!draft"><p>正在载入设置…</p><button @click="load">重新载入</button></div>
             <fieldset v-else :disabled="busy || disabled">
               <template v-if="tab==='connections'">
-                <h3>连接与 API</h3><p>百炼原生聊天、生图和视频使用中国站接口；其他兼容连接目前用于聊天与嵌入。密钥不会出现在导出文件中。</p>
+                <h3>连接与 API</h3><p>百炼原生聊天、生图和视频使用中国站接口；Ollama 连接可用于聊天、嵌入和 Agent；其他兼容连接目前用于聊天与嵌入。密钥不会出现在导出文件中。</p>
                 <article v-for="connection in draft.connections" :key="connection.id" class="connection-card">
                   <label>连接名称<input v-model="connection.name" maxlength="80" /></label>
                   <label>服务类型<select v-model="connection.provider" @change="providerChanged(connection)"><option value="dashscope">阿里云百炼</option><option value="ollama">Ollama 本地</option><option value="compatible">兼容聊天 / 嵌入 API</option></select></label>
@@ -28,6 +28,7 @@
                   <h4>{{module[1]}}</h4><p>{{module[2]}}</p>
                   <label>连接<select v-model="draft.modules[module[0]].connection"><option v-for="connection in eligible(module[0])" :key="connection.id" :value="connection.id">{{connection.name}}</option></select></label>
                   <label>模型<input v-model="draft.modules[module[0]].model" :list="'settings-models-'+module[0]" placeholder="选择或填写模型 ID" /><datalist :id="'settings-models-'+module[0]"><option v-for="model in application.models[draft.modules[module[0]].connection] || []" :key="model.id" :value="model.id" /></datalist></label>
+                  <p v-if="module[0]==='agent' && isOllama(draft.modules.agent.connection)">本机模型的上下文窗口由 Ollama 设置决定，默认 4096 token。Agent 建议在 Ollama 设置中把 Context length 调到 32k。</p>
                   <div class="button-row"><button @click="listModels(module[0])">刷新可选模型</button><button @click="checkCapabilities(module[0])">检查模型能力</button></div>
                 </article>
                 <article v-if="draft.budget" class="module-card">
@@ -35,7 +36,7 @@
                   <label>每轮上限（元）<input type="number" min="0" max="100000" step="0.5" v-model.number="draft.budget.turn_cost_cap" /></label>
                   <label>每日上限（元）<input type="number" min="0" max="100000" step="1" v-model.number="draft.budget.daily_cost_cap" /></label>
                 </article>
-                <p>更换嵌入连接或模型后会清空内存索引，下次文档问答自动重建；原文文件不删除。Agent 使用百炼内置工具和本机工具（文档检索、图片文字识别），生图和生视频使用上方的图片、视频模型；Codex 尚未接入。联网搜索仅在百炼聊天可用。</p>
+                <p>更换嵌入连接或模型后会清空内存索引，下次文档问答自动重建；原文文件不删除。Agent 使用百炼模型时可用百炼内置工具；使用本机模型时，联网搜索由上方“联网搜索”模型执行。两种情况都可用本机工具（文档检索、图片文字识别、图表），生图和生视频使用上方的图片、视频模型；Codex 尚未接入。普通聊天的联网搜索仅在百炼聊天可用。</p>
               </template>
               <template v-if="tab==='identity'">
                 <h3>角色与头像</h3><label>你的昵称<input v-model="draft.appearance.user_name" maxlength="100" /></label><label>助手显示名称<input v-model="draft.appearance.assistant_name" maxlength="100" /></label>
@@ -64,7 +65,7 @@
                 <div class="button-row"><button @click="exportData">导出设置与聊天记录</button><label>导入备份<input type="file" accept="application/json,.json" @change="importData" /></label><button @click="clearIndex">清空内存检索索引</button></div>
                 <p>清空聊天记录会刷新页面，请先停止生成并导出备份。</p><button :disabled="disabled" @click="clearHistory">清空聊天记录</button>
               </template>
-              <template v-if="tab==='about'"><h3>关于与诊断</h3><p>本次设置升级处于开发验证阶段，尚未生成新安装包。</p><p>已有能力：百炼聊天与工具、Agent 本机工具（文档检索、图片文字识别）、图片与视频接口、Ollama 聊天与嵌入、兼容聊天与嵌入接口。</p><p>暂未开放：Codex 执行、其他服务商生图视频、自动更新、托盘。不会用无效开关代替这些能力。</p><button @click="diagnose">检查后台</button><div v-if="desktop" class="button-row"><button @click="desktop.openData()">打开数据目录</button><button @click="desktop.openLogs()">查看后台日志</button><button @click="desktop.resetWindow()">恢复默认窗口大小</button><button @click="restartDesktop">重启桌面应用</button></div><p v-else>浏览器开发版不提供本机目录与窗口操作。桌面开发版已接入对应入口，窗口位置与大小自动记忆。</p><pre v-if="diagnostics">{{diagnostics}}</pre></template>
+              <template v-if="tab==='about'"><h3>关于与诊断</h3><p>本次设置升级处于开发验证阶段，尚未生成新安装包。</p><p>已有能力：百炼聊天与工具、Agent（百炼或本机 Ollama 模型）与本机工具（文档检索、图片文字识别、图表）、图片与视频接口、Ollama 聊天与嵌入、兼容聊天与嵌入接口。</p><p>暂未开放：Codex 执行、其他服务商生图视频、自动更新、托盘。不会用无效开关代替这些能力。</p><button @click="diagnose">检查后台</button><div v-if="desktop" class="button-row"><button @click="desktop.openData()">打开数据目录</button><button @click="desktop.openLogs()">查看后台日志</button><button @click="desktop.resetWindow()">恢复默认窗口大小</button><button @click="restartDesktop">重启桌面应用</button></div><p v-else>浏览器开发版不提供本机目录与窗口操作。桌面开发版已接入对应入口，窗口位置与大小自动记忆。</p><pre v-if="diagnostics">{{diagnostics}}</pre></template>
             </fieldset>
           </div>
         </div>
@@ -81,7 +82,7 @@ const props = defineProps({ disabled: Boolean })
 const emit = defineEmits(['close'])
 const draft = ref(null), dialog = ref(null), busy = ref(false), error = ref(''), notice = ref(''), tab = ref('connections'), showKey = ref({}), diagnostics = ref('')
 const tabs = [['connections','连接与 API'],['models','模型与功能'],['identity','角色与头像'],['appearance','背景与外观'],['parameters','功能参数'],['data','数据与隐私'],['about','关于与诊断']]
-const modules = [['chat','普通聊天','本地与云端可切换。'],['vision','图片理解','需要视觉模型；OCR 模式跟随普通聊天。'],['document','文档回答','阅读检索片段并回答，不等同于嵌入模型。'],['embedding','文档检索','使用专用嵌入模型；索引与查询始终使用同一配置。'],['agent','Agent','Agent 的对话模型，负责选择并调用工具（含搜图）。'],['search_image','文字搜图','仅旧版 Agent 接口使用。'],['image_search','以图搜图','仅旧版 Agent 接口使用。'],['image','图片生成','当前仅适配百炼原生图片接口，参数需与模型兼容。'],['video','视频生成','当前仅适配百炼视频接口；不会通过连接测试生成视频。']]
+const modules = [['chat','普通聊天','本地与云端可切换。'],['vision','图片理解','需要视觉模型；OCR 模式跟随普通聊天。'],['document','文档回答','阅读检索片段并回答，不等同于嵌入模型。'],['embedding','文档检索','使用专用嵌入模型；索引与查询始终使用同一配置。'],['agent','Agent','Agent 的对话模型，负责选择并调用工具。可用百炼模型，或支持工具调用的本机 Ollama 模型；本机模型不能用网页读取、代码运行和搜图，生图、生视频仍走百炼。'],['web_search','联网搜索（本机 Agent）','Agent 使用本机模型时，每次联网搜索交给这个百炼模型执行并整理成摘要，按次计费（搜索费加模型用量）。Agent 使用百炼模型时直接用内置搜索，不经过此项。'],['search_image','文字搜图','仅旧版 Agent 接口使用。'],['image_search','以图搜图','仅旧版 Agent 接口使用。'],['image','图片生成','当前仅适配百炼原生图片接口，参数需与模型兼容。'],['video','视频生成','当前仅适配百炼视频接口；不会通过连接测试生成视频。']]
 const clone = value => JSON.parse(JSON.stringify(value))
 const desktop = window.castoriceDesktop
 const previousFocus = document.activeElement
@@ -89,7 +90,9 @@ function close() { if (busy.value) return; if (draft.value && JSON.stringify(dra
 function trapFocus(event) { const elements = [...dialog.value.querySelectorAll('button:not(:disabled),input:not(:disabled),select:not(:disabled),textarea:not(:disabled)')].filter(el => el.offsetParent !== null); const first=elements[0],last=elements.at(-1); if (event.shiftKey && (document.activeElement===first || document.activeElement===dialog.value)) { event.preventDefault();last?.focus() } else if (!event.shiftKey && document.activeElement===last) { event.preventDefault();first?.focus() } }
 async function load() { error.value=''; await loadApplicationSettings(); if (application.config) draft.value=clone(application.config); else error.value=application.error }
 async function save() { if(props.disabled)return; busy.value=true;error.value='';notice.value='';try { draft.value=clone(await saveApplicationSettings(draft.value));notice.value='设置已保存，后续请求使用新配置。' } catch(e){error.value=e.message} finally{busy.value=false} }
-function eligible(module) { return draft.value.connections.filter(c => !['agent','search_image','image_search','image','video'].includes(module) || c.provider==='dashscope') }
+const DASHSCOPE_ONLY = ['web_search','search_image','image_search','image','video']
+function eligible(module) { return draft.value.connections.filter(c => module==='agent' ? ['dashscope','ollama'].includes(c.provider) : !DASHSCOPE_ONLY.includes(module) || c.provider==='dashscope') }
+function isOllama(id) { return draft.value.connections.find(c => c.id===id)?.provider==='ollama' }
 function providerChanged(c) { c.base_url=c.provider==='ollama'?'http://127.0.0.1:11434':c.provider==='dashscope'?'https://dashscope.aliyuncs.com/compatible-mode/v1':'';c.api_key='';c.clear_key=true }
 function addConnection() { draft.value.connections.push({id:crypto.randomUUID(),name:'新连接',provider:'compatible',base_url:'',has_key:false,api_key:''}) }
 function removeConnection(c) { if(Object.values(draft.value.modules).some(r=>r.connection===c.id)){error.value='请先将使用此连接的功能分配到其他连接，再删除。';return} draft.value.connections=draft.value.connections.filter(item=>item.id!==c.id) }

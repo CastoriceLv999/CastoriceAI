@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { applyAgentEvent, formatCost, newAgentReply, toolsFor, toolTitle } from './agentEvents.js'
+import { AGENT_TOOLS, CLOUD_ONLY_CHOICES, applyAgentEvent, choiceAvailable, formatCost, isLocalAgent, newAgentReply, toolsFor, toolTitle } from './agentEvents.js'
 import { CHART_URI_PREFIX } from './chart.js'
 
 const apply = (reply, ...events) => { for (const event of events) applyAgentEvent(reply, event); return reply }
@@ -77,4 +77,18 @@ test('tool menu, titles and costs', () => {
   assert.equal(formatCost(3.6, 'CNY'), '3.60 元')
   assert.equal(formatCost(0.004, 'CNY', 'en-US'), '¥<0.01')
   assert.equal(formatCost(null, null), '')
+})
+
+test('a local Agent model cannot use the tools that run on DashScope', () => {
+  const config = { connections: [{ id: 'bailian', provider: 'dashscope' }, { id: 'ollama', provider: 'ollama' }],
+    modules: { agent: { connection: 'ollama', model: 'qwen3.5:4b' } } }
+  assert.equal(isLocalAgent(config), true)
+  assert.equal(isLocalAgent({ ...config, modules: { agent: { connection: 'bailian', model: 'qwen4-35b-a3b' } } }), false)
+  assert.equal(isLocalAgent(null), false)
+  for (const choice of ['auto', 'search', 'chart', 'documents', 'image_gen', 'video_gen']) assert.equal(choiceAvailable(choice, true), true, choice)
+  for (const choice of CLOUD_ONLY_CHOICES) {
+    assert.ok(Object.hasOwn(AGENT_TOOLS, choice), choice)
+    assert.equal(choiceAvailable(choice, true), false, choice)
+    assert.equal(choiceAvailable(choice, false), true, choice)
+  }
 })

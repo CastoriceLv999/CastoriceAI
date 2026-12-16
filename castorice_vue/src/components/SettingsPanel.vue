@@ -41,8 +41,8 @@
         </template>
       </div>
       <div v-if="showAgentParams" class="settings-group">
-        <label>{{ t('agentSettings') }}<select :value="agentTool" @change="updateAgentTool" :aria-label="t('agentSettings')"><option value="auto">🔮 {{ t('toolAuto') }}</option><option value="search">🌐 {{ t('toolSearch') }}</option><option value="web_extract">📄 {{ t('toolWebExtract') }}</option><option value="code">💻 {{ t('toolCode') }}</option><option value="chart">📊 {{ t('toolChart') }}</option><option value="search_image">🖼️ {{ t('toolSearchImage') }}</option><option value="image_search">🔎 {{ t('toolImageSearch') }}</option><option value="documents">▧ {{ t('toolDocuments') }}</option><option value="image_gen">🎨 {{ t('toolImageGen') }}</option><option value="video_gen">🎬 {{ t('toolVideoGen') }}</option></select></label>
-        <p class="settings-hint">{{ t('descAuto') }}</p><p class="settings-hint">{{ t('agentHint') }}</p>
+        <label>{{ t('agentSettings') }}<select :value="agentTool" @change="updateAgentTool" :aria-label="t('agentSettings')"><option v-for="[value, icon, key] in AGENT_CHOICES" :key="value" :value="value" :disabled="!choiceAvailable(value, localAgent)">{{ icon }} {{ t(key) }}{{ choiceAvailable(value, localAgent) ? '' : t('needsCloud') }}</option></select></label>
+        <p class="settings-hint">{{ t('descAuto') }}</p><p v-if="localAgent" class="settings-hint">{{ t('localAgentHint') }}</p><p class="settings-hint">{{ t('agentHint') }}</p>
       </div>
       <p class="settings-hint">{{ t('nextRequest') }}</p>
       <button type="button" class="reset-parameters" @click="emit('reset')">{{ t('reset') }}</button>
@@ -54,6 +54,13 @@
 <script setup>
 import { computed, inject } from 'vue'
 import { IMAGE_SIZES, VIDEO_RATIOS } from '../utils/preferences.js'
+import { choiceAvailable, isLocalAgent } from '../utils/agentEvents.js'
+import { application } from '../composables/useApplicationSettings.js'
+
+const AGENT_CHOICES = [['auto', '🔮', 'toolAuto'], ['search', '🌐', 'toolSearch'], ['web_extract', '📄', 'toolWebExtract'], ['code', '💻', 'toolCode'],
+  ['chart', '📊', 'toolChart'], ['search_image', '🖼️', 'toolSearchImage'], ['image_search', '🔎', 'toolImageSearch'], ['documents', '▧', 'toolDocuments'],
+  ['image_gen', '🎨', 'toolImageGen'], ['video_gen', '🎬', 'toolVideoGen']]
+const localAgent = computed(() => isLocalAgent(application.config))
 
 const props = defineProps({
   modelValue: Number,
@@ -148,6 +155,8 @@ const i18n = {
     toolWebExtract: '网页抓取',
     toolCode: '代码解释器',
     toolChart: '绘制图表',
+    needsCloud: '（需百炼模型）',
+    localAgentHint: 'Agent 当前使用本机模型：联网搜索每次交给百炼执行，按次计费；网页抓取、代码解释器、文搜图和图搜图需要百炼模型。',
     toolSearchImage: '文搜图',
     toolImageSearch: '图搜图',
     toolDocuments: '文档检索',
@@ -203,6 +212,8 @@ const i18n = {
     toolWebExtract: 'Web Extract',
     toolCode: 'Code Interpreter',
     toolChart: 'Chart',
+    needsCloud: ' (needs a DashScope model)',
+    localAgentHint: 'The Agent is using a local model: each web search runs on DashScope and is billed per search; page reading, code, image search and similar images need a DashScope model.',
     toolSearchImage: 'Text-to-Image Search',
     toolImageSearch: 'Image-to-Image Search',
     toolDocuments: 'Document Search',
