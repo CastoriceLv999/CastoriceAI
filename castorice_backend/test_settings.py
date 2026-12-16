@@ -121,11 +121,21 @@ class SettingsTests(unittest.TestCase):
             asyncio.run(denied())
 
     def test_models_list_does_not_generate(self):
-        transport=httpx.MockTransport(lambda request:httpx.Response(200,json={'models':[{'name':'qwen3.5:4b'}]}))
-        client=httpx.AsyncClient(transport=transport)
+        paths=[]
+        def reply(request):
+            paths.append(request.url.path)
+            return httpx.Response(200,json={'models':[{'name':'qwen3.5:4b','capabilities':['completion','tools']},{'name':'older:1b'}]})
+        client=httpx.AsyncClient(transport=httpx.MockTransport(reply))
         with patch('settings_api.httpx.AsyncClient',return_value=client):
             response=self.client.post('/api/settings/models',json={'connection':'ollama'})
-        self.assertEqual(response.json()['models'],[{'id':'qwen3.5:4b'}])
+        # Capabilities pass through when Ollama lists them; an older Ollama lists none.
+        self.assertEqual(response.json()['models'],[{'id':'qwen3.5:4b','capabilities':['completion','tools']},{'id':'older:1b'}])
+        self.assertEqual(paths,['/api/tags'])
+
+    def test_settings_name_each_modules_default_model(self):
+        defaults=self.client.get('/api/settings').json()['default_models']
+        self.assertEqual(defaults,{name:route['model'] for name,route in self.config.value['modules'].items()})
+        self.assertIn('agent',defaults)
 
 if __name__=='__main__':
     unittest.main()

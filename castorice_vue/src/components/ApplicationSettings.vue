@@ -26,8 +26,8 @@
                 <h3>按功能选择模型</h3><p>云端会接收分配给该功能的消息、资料或图片。请分别检查文档回答与嵌入连接；两者都选择本机，文档处理才全程留在本地。</p>
                 <article v-for="module in modules" :key="module[0]" class="module-card">
                   <h4>{{module[1]}}</h4><p>{{module[2]}}</p>
-                  <label>连接<select v-model="draft.modules[module[0]].connection"><option v-for="connection in eligible(module[0])" :key="connection.id" :value="connection.id">{{connection.name}}</option></select></label>
-                  <label>模型<input v-model="draft.modules[module[0]].model" :list="'settings-models-'+module[0]" placeholder="选择或填写模型 ID" /><datalist :id="'settings-models-'+module[0]"><option v-for="model in application.models[draft.modules[module[0]].connection] || []" :key="model.id" :value="model.id" /></datalist></label>
+                  <label>连接<select v-model="draft.modules[module[0]].connection" @change="connectionChanged(module[0])"><option v-for="connection in eligible(module[0])" :key="connection.id" :value="connection.id">{{connection.name}}</option></select></label>
+                  <label>模型<select v-if="isOllama(draft.modules[module[0]].connection)" v-model="draft.modules[module[0]].model"><option v-if="draft.modules[module[0]].model && !modelListed(module[0])" :value="draft.modules[module[0]].model">{{draft.modules[module[0]].model}}{{application.models[draft.modules[module[0]].connection] ? '（本机没有或不适用）' : ''}}</option><option v-for="model in modelChoices(module[0])" :key="model.id" :value="model.id">{{model.id}}</option></select><template v-else><input v-model="draft.modules[module[0]].model" :list="'settings-models-'+module[0]" placeholder="选择或填写模型 ID" /><datalist :id="'settings-models-'+module[0]"><option v-for="model in modelChoices(module[0])" :key="model.id" :value="model.id" /></datalist></template></label>
                   <p v-if="module[0]==='agent' && isOllama(draft.modules.agent.connection)">本机模型的上下文窗口由 Ollama 设置决定，默认 4096 token。Agent 建议在 Ollama 设置中把 Context length 调到 32k。</p>
                   <div class="button-row"><button @click="listModels(module[0])">刷新可选模型</button><button @click="checkCapabilities(module[0])">检查模型能力</button></div>
                 </article>
@@ -77,7 +77,7 @@
 <script setup>
 import { nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import AvatarPicker from './AvatarPicker.vue'
-import { application, defaultAppearance, loadApplicationSettings, refreshModels, saveApplicationSettings, settingsRequest } from '../composables/useApplicationSettings.js'
+import { application, connectionAllowed, defaultAppearance, loadApplicationSettings, pickModel, refreshModels, saveApplicationSettings, settingsRequest, suitableModels } from '../composables/useApplicationSettings.js'
 const props = defineProps({ disabled: Boolean })
 const emit = defineEmits(['close'])
 const draft = ref(null), dialog = ref(null), busy = ref(false), error = ref(''), notice = ref(''), tab = ref('connections'), showKey = ref({}), diagnostics = ref('')
@@ -88,11 +88,29 @@ const desktop = window.castoriceDesktop
 const previousFocus = document.activeElement
 function close() { if (busy.value) return; if (draft.value && JSON.stringify(draft.value) !== JSON.stringify(application.config) && !confirm('放弃尚未保存的连接、头像和外观设置？')) return; emit('close') }
 function trapFocus(event) { const elements = [...dialog.value.querySelectorAll('button:not(:disabled),input:not(:disabled),select:not(:disabled),textarea:not(:disabled)')].filter(el => el.offsetParent !== null); const first=elements[0],last=elements.at(-1); if (event.shiftKey && (document.activeElement===first || document.activeElement===dialog.value)) { event.preventDefault();last?.focus() } else if (!event.shiftKey && document.activeElement===last) { event.preventDefault();first?.focus() } }
-async function load() { error.value=''; await loadApplicationSettings(); if (application.config) draft.value=clone(application.config); else error.value=application.error }
+async function load() {
+  error.value=''; await loadApplicationSettings()
+  if (!application.config) { error.value=application.error; return }
+  draft.value=clone(application.config)
+  // Local connections list their installed models, so the model menus can show them.
+  for (const id of new Set(Object.values(draft.value.modules).map(route => route.connection))) if (isOllama(id)) refreshModels(id).catch(() => {})
+}
 async function save() { if(props.disabled)return; busy.value=true;error.value='';notice.value='';try { draft.value=clone(await saveApplicationSettings(draft.value));notice.value='设置已保存，后续请求使用新配置。' } catch(e){error.value=e.message} finally{busy.value=false} }
-const DASHSCOPE_ONLY = ['web_search','search_image','image_search','image','video']
-function eligible(module) { return draft.value.connections.filter(c => module==='agent' ? ['dashscope','ollama'].includes(c.provider) : !DASHSCOPE_ONLY.includes(module) || c.provider==='dashscope') }
+function eligible(module) { return draft.value.connections.filter(c => connectionAllowed(module, c)) }
 function isOllama(id) { return draft.value.connections.find(c => c.id===id)?.provider==='ollama' }
+function modelChoices(module) { return suitableModels(module, application.models[draft.value.modules[module].connection] || []) }
+function modelListed(module) { return modelChoices(module).some(model => model.id === draft.value.modules[module].model) }
+// Moving a module to another connection reads that connection's models and picks one that suits the module.
+async function connectionChanged(module) {
+  const route = draft.value.modules[module], connection = route.connection
+  error.value = ''
+  if (!application.config?.connections.some(c => c.id === connection)) { route.model = ''; error.value = '请先保存新连接，再为功能选择它的模型'; return }
+  let models
+  try { models = (await refreshModels(connection)).models } catch (e) { if (route.connection === connection) { route.model = ''; error.value = e.message } return }
+  if (route.connection !== connection) return
+  route.model = pickModel(module, models, route.model, application.config.default_models?.[module])
+  if (!route.model) error.value = '这个连接没有适合该功能的模型' + (module === 'agent' ? '（Agent 需要支持工具调用的模型）' : '')
+}
 function providerChanged(c) { c.base_url=c.provider==='ollama'?'http://127.0.0.1:11434':c.provider==='dashscope'?'https://dashscope.aliyuncs.com/compatible-mode/v1':'';c.api_key='';c.clear_key=true }
 function addConnection() { draft.value.connections.push({id:crypto.randomUUID(),name:'新连接',provider:'compatible',base_url:'',has_key:false,api_key:''}) }
 function removeConnection(c) { if(Object.values(draft.value.modules).some(r=>r.connection===c.id)){error.value='请先将使用此连接的功能分配到其他连接，再删除。';return} draft.value.connections=draft.value.connections.filter(item=>item.id!==c.id) }

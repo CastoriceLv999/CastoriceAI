@@ -66,6 +66,8 @@ class Configuration:
                            'pause_hidden': True, 'reduce_motion': False, 'font_size': 16, 'music_enabled': True, 'music_volume': 0.45,
                            'send_key': 'enter', 'system_prompt': ''},
             'budget': dict(DEFAULT_BUDGET)}
+        # Shown to the settings page, which offers a module's default again when it moves back to DashScope.
+        self.default_models = {name: route['model'] for name, route in self.value['modules'].items()}
         if self.path.exists():
             try:
                 loaded = json.loads(self.path.read_text(encoding='utf-8'))
@@ -85,6 +87,7 @@ class Configuration:
             connection.setdefault('use_environment_key', connection['id'] == 'bailian')
             connection['has_key'] = bool(connection.pop('secret', '') or connection['id'] == 'bailian' and connection.get('use_environment_key', True) and os.getenv('DASHSCOPE_API_KEY'))
         result['credential_storage'] = 'Windows 用户加密' if os.name == 'nt' else '本地文件（仅当前用户权限）'
+        result['default_models'] = dict(self.default_models)
         return result
 
     def connection(self, identity):

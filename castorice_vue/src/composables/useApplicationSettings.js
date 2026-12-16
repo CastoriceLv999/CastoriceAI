@@ -26,8 +26,37 @@ export async function saveApplicationSettings(config) {
 }
 export async function refreshModels(connection) {
   const result = await settingsRequest('/models', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ connection }) })
+  // Ollama says what each model can do. Older versions leave it out of the list; ask for each model then.
+  if (application.config?.connections.find(c => c.id === connection)?.provider === 'ollama') {
+    await Promise.all(result.models.filter(model => !Array.isArray(model.capabilities)).map(async model => {
+      try {
+        const answer = await settingsRequest('/capabilities', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ connection, model: model.id }) })
+        if (Array.isArray(answer.capabilities)) model.capabilities = answer.capabilities
+      } catch { /* unknown capabilities: the model stays selectable */ }
+    }))
+  }
   application.models[connection] = result.models
   return result
+}
+// Modules that only DashScope's own tools or generation services can serve. The Agent may also use a
+// model on the local Ollama server. The backend checks the same rule when saving (configuration.py).
+const DASHSCOPE_ONLY = ['web_search', 'search_image', 'image_search', 'image', 'video']
+export function connectionAllowed(module, connection) {
+  if (module === 'agent') return ['dashscope', 'ollama'].includes(connection?.provider)
+  return !DASHSCOPE_ONLY.includes(module) || connection?.provider === 'dashscope'
+}
+// What a module needs from a model. Ollama lists each model's capabilities; cloud lists do not, so
+// every model on them counts as suitable.
+const MODEL_NEEDS = { chat: ['completion'], document: ['completion'], vision: ['completion', 'vision'], agent: ['completion', 'tools'], embedding: ['embedding'] }
+export function suitableModels(module, models = []) {
+  const needs = MODEL_NEEDS[module] || []
+  return models.filter(model => !Array.isArray(model.capabilities) || needs.every(need => model.capabilities.includes(need)))
+}
+// The model to use once a connection's models are known: the current one if it suits the module, else the
+// module's default (when the connection has it), else the first suitable model; '' when none suits.
+export function pickModel(module, models, current, preferred) {
+  const ids = suitableModels(module, models).map(model => model.id)
+  return [current, preferred].find(id => id && ids.includes(id)) || ids[0] || ''
 }
 export function routeFor(module) { return application.config?.modules[module] }
 export function appearance() { return application.config?.appearance || defaultAppearance }

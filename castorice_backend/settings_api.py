@@ -42,7 +42,10 @@ def settings_router(config, assets, invalidate):
                 if connection['provider'] == 'ollama':
                     result = await client.get(connection['base_url'] + '/api/tags')
                     result.raise_for_status()
-                    entries = [{'id': item['name']} for item in result.json().get('models', [])]
+                    # Ollama says what each model can do (completion, tools, vision, embedding...), so the
+                    # settings page can offer only the models that suit a module.
+                    entries = [{'id': item['name'], **({'capabilities': item['capabilities']} if isinstance(item.get('capabilities'), list) else {})}
+                               for item in result.json().get('models', [])]
                 else:
                     if not connection['api_key']:
                         raise HTTPException(400, '请先保存 API Key')

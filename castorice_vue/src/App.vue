@@ -114,7 +114,7 @@
       <TitleHeader page-type="agent" />
       <div class="main-layout" >
         <main class="content">
-          <div class="chat-quick-options"><label>{{ currentLang === 'en-US' ? 'Tools' : '工具' }}<select v-model="agentTool" :disabled="agentBusy"><option v-for="choice in AGENT_TOOL_CHOICES" :key="choice[0]" :value="choice[0]">{{ currentLang === 'en-US' ? choice[2] : choice[1] }}</option></select></label><ModelSwitcher module="agent" :disabled="agentBusy" @settings="settingsOpen=true" /></div>
+          <div class="chat-quick-options"><label>{{ currentLang === 'en-US' ? 'Tools' : '工具' }}<select v-model="agentTool" :disabled="agentBusy"><option v-for="choice in AGENT_TOOL_CHOICES" :key="choice[0]" :value="choice[0]" :disabled="!choiceAvailable(choice[0], localAgent)">{{ agentChoiceLabel(choice) }}</option></select></label><ModelSwitcher module="agent" :disabled="agentBusy" @settings="settingsOpen=true" /></div>
           <AgentStudio
             :external-disabled="application.pendingRoutes.agent"
             :agentTool="agentTool"
@@ -209,7 +209,7 @@ import VideoStudio from './components/VideoStudio.vue'
 import StudioHistory from './components/StudioHistory.vue'
 import ImagePreview from './components/ImagePreview.vue'
 import AgentStudio from './components/AgentStudio.vue'
-import { AGENT_TOOL_CHOICES } from './utils/agentEvents.js'
+import { AGENT_TOOL_CHOICES, choiceAvailable, isLocalAgent } from './utils/agentEvents.js'
 import AgentHistory from './components/AgentHistory.vue'
 
 const preferences = usePreferences()
@@ -469,6 +469,14 @@ const clearFiles = () => { uploadedFiles.value = [] }
 // ==================== Agent 会话状态 ====================
 const agentBusy = ref(false)
 const agentTool = toRef(preferences.values, 'agentTool')
+// An Agent on a local Ollama model cannot use the tools that run on DashScope's servers.
+const localAgent = computed(() => isLocalAgent(application.config))
+const agentChoiceLabel = ([value, zh, en]) => {
+  const english = currentLang.value === 'en-US'
+  if (choiceAvailable(value, localAgent.value)) return english ? en : zh
+  return english ? `${en} (needs a DashScope model)` : `${zh}（需百炼模型）`
+}
+watch(localAgent, local => { if (local && !choiceAvailable(agentTool.value, true)) agentTool.value = 'auto' }, { immediate: true })
 const agentSessionData = ref(null)
 const agentStudioRef = ref(null)
 const agentHistoryRef = ref(null)
