@@ -56,14 +56,23 @@ _TEXT = {
         'files.listed': '列出 {count} 项',
         'files.listed_part': '列出前 {count} 项，还有更多',
         'files.empty': '没有找到文件',
-        'folders.list': ('用户已授权你只读访问以下文件夹，无需确认：\n{folders}\n'
+        'folders.list': ('用户已授权你只读访问以下文件夹，无需确认：\n{folders}\n{known}'
                          '先用 list_folder 查看其中有哪些文件（可用 recursive 查看子文件夹），再用 read_file 读取需要的文件。'
-                         '其他位置也能访问，但会先请用户确认；需要同一文件夹中的多个文件时，先用 list_folder 查看该文件夹，确认一次即可。'
-                         '只使用用户给出或工具返回的路径，不要猜测；~ 表示用户的主文件夹。'),  # to the model
+                         '其他位置也能打开：你调用 list_folder 或 read_file 时，应用会弹出确认框请用户选择，所以不用先在回答中征求许可。'
+                         '用户请你查看某个位置，或问你能否查看时，直接调用工具。'
+                         '需要同一文件夹中的多个文件时，先用 list_folder 查看该文件夹，确认一次即可。'
+                         '只使用用户给出、工具返回或本说明中的路径，不要猜测；~ 表示用户的主文件夹。'),  # to the model
         'folders.more': '\n另有 {more} 个已授权的文件夹未列出：不带 path 调用 list_folder 可列出全部，pattern 可按路径中的任意部分筛选。',  # to the model
-        'folders.none': ('用户还没有授权文件夹。list_folder 和 read_file 可以按完整路径打开文件夹和文件（只读），'
-                         '会先请用户确认。需要同一文件夹中的多个文件时，先用 list_folder 查看该文件夹，确认一次即可。'
-                         '只使用用户给出或工具返回的路径，不要猜测；~ 表示用户的主文件夹。'),  # to the model
+        'folders.none': ('用户还没有授权文件夹。\n{known}'
+                         'list_folder 和 read_file 可以按完整路径打开文件夹和文件（只读）：你调用工具时，应用会弹出确认框请用户选择，'
+                         '所以不用先在回答中征求许可。用户请你查看某个位置，或问你能否查看时，直接调用工具。'
+                         '需要同一文件夹中的多个文件时，先用 list_folder 查看该文件夹，确认一次即可。'
+                         '只使用用户给出、工具返回或本说明中的路径，不要猜测；~ 表示用户的主文件夹。'),  # to the model
+        'folders.known': '用户的常用文件夹：\n{folders}\n',  # to the model
+        'folders.item': '- {name}：{path}',  # to the model
+        'folders.desktop': '桌面',  # to the model
+        'folders.documents': '文档',  # to the model
+        'folders.downloads': '下载',  # to the model
         'web.no_key': '{service}需要百炼 API Key，请在设置中填写',
         'web.unreachable': '无法连接百炼{service}：{reason}',
         'web.http': '百炼{service}返回 HTTP {status}：{reason}',
@@ -149,17 +158,28 @@ _TEXT = {
         'files.listed': 'Listed {count} items',
         'files.listed_part': 'Listed the first {count} items; there are more',
         'files.empty': 'No files found',
-        'folders.list': ('The user has given you read-only access to these folders, without asking:\n{folders}\n'
+        'folders.list': ('The user has given you read-only access to these folders, without asking:\n{folders}\n{known}'
                          'Use list_folder to see what is in them (recursive also lists subfolders), then read_file to read '
-                         'the files you need. Other locations can be opened too, but the user is asked first; '
-                         'when you need several files from one folder, list that folder first so that one approval covers '
-                         'them. Use only paths the user gave or a tool returned, never guessed ones; ~ is the user\'s home folder.'),  # to the model
+                         'the files you need. Other locations can be opened too: when you call list_folder or read_file on '
+                         'one, the app asks the user on an approval card, so do not ask for permission in your reply first. '
+                         'When the user asks you to look at a location, or whether you can, call the tool. When you need '
+                         'several files from one folder, list that folder first so that one approval covers them. Use only '
+                         'paths the user gave, a tool returned or these instructions name, never guessed ones; ~ is the '
+                         'user\'s home folder.'),  # to the model
         'folders.more': ('\nGranted folders not listed here: {more}. Call list_folder without a path to list them all; '
                          'pattern filters them by any part of the path.'),  # to the model
-        'folders.none': ('The user has not granted any folders. list_folder and read_file can open a folder or file by its '
-                         'full path (read-only); the user is asked first. When you need several files from one '
-                         'folder, list that folder first so that one approval covers them. Use only paths the user gave '
-                         'or a tool returned, never guessed ones; ~ is the user\'s home folder.'),  # to the model
+        'folders.none': ('The user has not granted any folders.\n{known}'
+                         'list_folder and read_file can open a folder or file by its full path (read-only): when you call '
+                         'one, the app asks the user on an approval card, so do not ask for permission in your reply first. '
+                         'When the user asks you to look at a location, or whether you can, call the tool. When you need '
+                         'several files from one folder, list that folder first so that one approval covers them. Use only '
+                         'paths the user gave, a tool returned or these instructions name, never guessed ones; ~ is the '
+                         'user\'s home folder.'),  # to the model
+        'folders.known': 'The user\'s common folders:\n{folders}\n',  # to the model
+        'folders.item': '- {name}: {path}',  # to the model
+        'folders.desktop': 'Desktop',  # to the model
+        'folders.documents': 'Documents',  # to the model
+        'folders.downloads': 'Downloads',  # to the model
         'web.no_key': 'DashScope {service} needs an API key (Model Studio); add it in Settings',
         'web.unreachable': 'Could not reach DashScope {service}: {reason}',
         'web.http': 'DashScope {service} returned HTTP {status}: {reason}',

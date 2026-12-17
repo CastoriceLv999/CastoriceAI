@@ -11,7 +11,10 @@ the tool asks the user first (`ToolContext.approve()`), with three answers:
   answer is enough.
 - "Deny". A location the user declined is declined again without asking for the rest of the turn,
   so a model that retries cannot fill the page with approval cards.
-A path may start with ~, the user's home folder.
+A path may start with ~, the user's home folder. The model's note also names the user's Desktop,
+Documents and Downloads folders, where Windows keeps them, so the model need not guess their paths;
+opening them still asks first. The note tells the model that calling a tool is what asks the user:
+a small model otherwise answered "I need your permission" without calling one, and no card appeared.
 
 Some paths are refused without asking:
 - network paths, device names and alternate data streams;
@@ -35,12 +38,14 @@ from __future__ import annotations
 
 import asyncio
 import codecs
+import ctypes
 import difflib
 import fnmatch
 import functools
 import os
 import re
 import threading
+import uuid
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
@@ -166,13 +171,64 @@ class _Access:
         return [root.real if resolved else root.path for root in self.roots] + [path for path, folder in self.approved if folder]
 
 
+# ---------------------------------------------------------------- the user's common folders
+_KNOWN_FOLDERS = (('desktop', 'B4BFCC3A-DB2C-424C-B029-7FE99A87C641', 'Desktop'),
+                  ('documents', 'FDD39AD0-238F-46AF-ADB4-6C85480369C7', 'Documents'),
+                  ('downloads', '374DE290-123F-4565-9164-39C4925E467B', 'Downloads'))
+"""The folders the model's note names, so that it need not guess where they are: (key, Windows
+KNOWNFOLDERID, usual name in the home folder)."""
+
+
+def known_folders() -> list[tuple[str, Path]]:
+    """The user's Desktop, Documents and Downloads folders that exist, where Windows keeps them: they may
+    have been moved, for example into OneDrive. Elsewhere, the folders of those names in the home folder.
+    Naming them grants nothing: opening one asks the user like any other location."""
+    found: list[tuple[str, Path]] = []
+    for key, folder_id, name in _KNOWN_FOLDERS:
+        path = (_known_folder(folder_id) if _WINDOWS else None) or Path(os.path.expanduser('~')) / name
+        try:
+            if path.is_dir():
+                found.append((key, path))
+        except (OSError, ValueError):
+            continue
+    return found
+
+
+def _known_folder(folder_id: str) -> Path | None:
+    """SHGetKnownFolderPath: where Windows keeps a known folder, or None if it cannot say."""
+    try:
+        shell32, ole32 = _shell()
+        pointer = ctypes.c_void_p()
+        failed = shell32.SHGetKnownFolderPath(uuid.UUID(folder_id).bytes_le, 0, None, ctypes.byref(pointer))
+        try:
+            return None if failed or not pointer.value else Path(ctypes.wstring_at(pointer.value))
+        finally:
+            ole32.CoTaskMemFree(pointer)  # Also after a failure, as the documentation asks.
+    except (OSError, AttributeError, ValueError):
+        return None
+
+
+@functools.cache
+def _shell() -> tuple[Any, Any]:
+    """Private handles, so that the argument types set here do not change ctypes.windll for other code."""
+    shell32, ole32 = ctypes.WinDLL('shell32'), ctypes.WinDLL('ole32')
+    shell32.SHGetKnownFolderPath.argtypes = (ctypes.c_char_p, ctypes.c_ulong, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p))
+    shell32.SHGetKnownFolderPath.restype = ctypes.c_long
+    ole32.CoTaskMemFree.argtypes = (ctypes.c_void_p,)
+    ole32.CoTaskMemFree.restype = None
+    return shell32, ole32
+
+
 def file_tools(folders: Callable[[], Iterable[str]], extract: Callable[[Path, str], str] | None = None, *,
                protected: Iterable[Path] = (), grant: Callable[[str], bool | None] | None = None,
-               max_folders: int = MAX_GRANTED) -> tuple[ToolSpec, ...]:
+               max_folders: int = MAX_GRANTED,
+               known: Callable[[], Iterable[tuple[str, Path]]] = known_folders) -> tuple[ToolSpec, ...]:
     """`folders` returns the granted folders from the settings. `extract(path, extension)` returns the
     text of a PDF, Word or Excel file ('' when it has none). Files in `protected` are never read.
     `grant(folder)` adds a folder to the settings ("Always allow"); False means it could not. Without
-    it, or once `folders` holds `max_folders`, the approval card offers only this session."""
+    it, or once `folders` holds `max_folders`, the approval card offers only this session. `known()`
+    returns the user's common folders that the model's note names, as ('desktop', 'documents' or
+    'downloads', path)."""
     shielded = frozenset(os.path.normcase(os.path.realpath(path)) for path in protected)
     shielded_names = frozenset(os.path.basename(path).lower() for path in shielded)
     cache: OrderedDict[tuple[str, int, int], tuple[str, bool]] = OrderedDict()
@@ -418,9 +474,10 @@ def file_tools(folders: Callable[[], Iterable[str]], extract: Callable[[Path, st
         return {'cite': context.cite(_source(result)), **result}
 
     def instructions(lang: str) -> str:
-        """Tells the model which folders open without asking, and that other locations ask first. It
-        names at most MAX_NOTED of them and checks only those exist, without resolving links, so a long
-        list neither fills the model's context nor slows the start of the turn."""
+        """Tells the model which folders open without asking, where the user's common folders are, and
+        that calling a tool on any other location makes the app ask the user. It names at most MAX_NOTED
+        granted folders and checks only those exist, without resolving links, so a long list neither fills
+        the model's context nor slows the start of the turn."""
         paths: list[Path] = []
         seen: set[str] = set()
         for folder in folders():
@@ -436,12 +493,14 @@ def file_tools(folders: Callable[[], Iterable[str]], extract: Callable[[Path, st
             checked += 1
             if os.path.isdir(path):
                 shown.append(path)
+        common = '\n'.join(text(lang, 'folders.item', name=text(lang, f'folders.{key}'), path=path) for key, path in known())
+        common = text(lang, 'folders.known', folders=common) if common else ''
         if not shown:
-            return text(lang, 'folders.none')
+            return text(lang, 'folders.none', known=common)
         listed = '\n'.join(f'- {path}' for path in shown)
         if checked < len(paths):
             listed += text(lang, 'folders.more', more=len(paths) - checked)
-        return text(lang, 'folders.list', folders=listed)
+        return text(lang, 'folders.list', folders=listed, known=common)
 
     return (
         ToolSpec('list_folder', {'zh-CN': '正在查看文件夹', 'en-US': 'Listing a folder'},
@@ -449,8 +508,8 @@ def file_tools(folders: Callable[[], Iterable[str]], extract: Callable[[Path, st
                  description=('List the files and subfolders of a folder on this computer (read-only). Returns full paths '
                               'to pass to read_file, with sizes in bytes and modification times. Use pattern (such as '
                               '"*.pdf") and recursive to find files in subfolders. Granted folders open at once. For any '
-                              'other folder the user is asked first; their approval also covers the files and subfolders '
-                              'in it.'),
+                              'other folder, calling this tool makes the app ask the user on an approval card, so do not '
+                              'ask in your reply first; their approval also covers the files and subfolders in it.'),
                  parameters=ListFolder, handler=list_folder, render=_render_listing, timeout=30.0,
                  instructions=instructions),
         ToolSpec('read_file', {'zh-CN': '正在读取文件', 'en-US': 'Reading a file'},
@@ -458,8 +517,8 @@ def file_tools(folders: Callable[[], Iterable[str]], extract: Callable[[Path, st
                  description=('Read a file on this computer (read-only): text, Markdown, code, CSV, JSON, PDF, Word (.docx) '
                               'or Excel. Returns up to max_chars characters from start. When next_start is set, more text '
                               'follows: call again with start=next_start if you need it. Files in granted folders open at '
-                              'once; for any other file the user is asked first. Base the answer on the text and name the '
-                              'file you used.'),
+                              'once; for any other file, calling this tool makes the app ask the user on an approval card, so '
+                              'do not ask in your reply first. Base the answer on the text and name the file you used.'),
                  parameters=ReadFile, handler=read_file, render=_render_reading, timeout=120.0,
                  instructions=instructions, cites=True),
     )

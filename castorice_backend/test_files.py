@@ -111,6 +111,7 @@ class FileToolTests(unittest.IsolatedAsyncioTestCase):
         self.extracted, self.grants = [], []
         self.state, self.session = {}, {}  # One turn's state, and the conversation's.
         self.answers, self.asked, self.offered = [], [], []  # The user's answers, the questions and what they offered.
+        self.known = []  # The user's common folders that the note names; none unless a test sets them.
         self.tools = self.make_tools()
 
     def extract(self, path, extension):
@@ -118,6 +119,7 @@ class FileToolTests(unittest.IsolatedAsyncioTestCase):
         return {'.pdf': 'PDF text: revenue grew 12%.'}.get(extension, '')
 
     def make_tools(self, **options):
+        options.setdefault('known', lambda: self.known)
         return {tool.name: tool for tool in file_tools(lambda: self.folders, self.extract, protected=[self.settings], **options)}
 
     def allow_always(self, saved=True, **options):
@@ -434,6 +436,36 @@ class FileToolTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(f'- {extra[0]}\nGranted folders not listed here: 2. Call list_folder without a path', english)
         with mock.patch('agent.files.MAX_NOTED', 4):  # All fit: no count.
             self.assertNotIn('另有', self.tools['read_file'].instructions('zh-CN'))
+
+    def test_the_note_names_the_common_folders_and_that_calling_a_tool_asks(self):
+        # A small model read "the user is asked first" as "ask in the reply" and called no tool, so no card appeared.
+        desktop = self.base / 'Desktop'
+        desktop.mkdir()
+        self.known = [('desktop', desktop), ('downloads', self.outside)]
+        note, english = self.tools['read_file'].instructions('zh-CN'), self.tools['read_file'].instructions('en-US')
+        self.assertIn(f'- {self.granted}\n用户的常用文件夹：\n- 桌面：{desktop}\n- 下载：{self.outside}\n先用 list_folder', note)
+        self.assertIn('应用会弹出确认框请用户选择，所以不用先在回答中征求许可。用户请你查看某个位置，或问你能否查看时，直接调用工具。', note)
+        self.assertIn(f"The user's common folders:\n- Desktop: {desktop}\n- Downloads: {self.outside}\n", english)
+        self.assertIn('the app asks the user on an approval card, so do not ask for permission in your reply first', english)
+        self.folders = []  # Nothing granted: the same folders and the same rule.
+        note = self.tools['list_folder'].instructions('zh-CN')
+        self.assertTrue(note.startswith(f'用户还没有授权文件夹。\n用户的常用文件夹：\n- 桌面：{desktop}\n'), note)
+        self.assertIn('直接调用工具', note)
+        self.known = []
+        self.assertTrue(self.tools['list_folder'].instructions('zh-CN').startswith('用户还没有授权文件夹。\nlist_folder'))
+        for tool in self.tools.values():
+            self.assertIn('calling this tool makes the app ask the user on an approval card', tool.description)
+
+    def test_the_common_folders_are_where_windows_keeps_them(self):
+        found = files.known_folders()
+        self.assertLessEqual({key for key, _ in found}, {'desktop', 'documents', 'downloads'})
+        self.assertTrue(all(path.is_dir() for _, path in found))
+        if os.name == 'nt':
+            import ctypes
+            buffer = ctypes.create_unicode_buffer(260)  # SHGetFolderPathW, the older API, as a second opinion.
+            if ctypes.windll.shell32.SHGetFolderPathW(None, 0x10, None, 0, buffer) == 0 and os.path.isdir(buffer.value):
+                self.assertEqual(dict(found).get('desktop'), Path(buffer.value))
+            self.assertIsNone(files._known_folder('00000000-0000-0000-0000-000000000001'))  # Unknown id
 
     def test_offered_by_default_with_a_note_on_the_folders(self):
         registry = ToolRegistry(self.tools.values())
