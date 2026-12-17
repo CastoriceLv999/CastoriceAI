@@ -175,6 +175,33 @@ test('restoring an interrupted conversation does not send a model request', () =
   } finally { scope.stop() }
 })
 
+test('a video that outlives its turn is fetched from the backend and announced', async () => {
+  const video = { id: 'call_video', tool: 'generate_video', label: '正在生成视频', status: 'running', summary: '', progress: 0.4, detail: '正在生成' }
+  const declined = { id: 'call_other', tool: 'generate_video', label: '正在生成视频', status: 'declined', summary: '已拒绝执行此步骤' }
+  const saved = JSON.stringify({ version: 1, messages: [{ role: 'user', content: 'make a video' },
+    { role: 'assistant', content: 'No video.', turnId: 'msg_0', steps: [declined], videos: [] }],
+  streaming: { role: 'assistant', content: '', turnId: 'msg_1', steps: [video], videos: [] } })
+  const reports = [[{ id: 'task-1', kind: 'video', status: 'RUNNING', step_id: 'call_video', done: false, step_status: 'cancelled', summary: '', artifacts: [] }],
+    [{ id: 'task-1', kind: 'video', status: 'SUCCEEDED', step_id: 'call_video', done: true, step_status: 'completed', summary: '已生成 5 秒视频',
+      artifacts: [{ id: 'a1', kind: 'video', uri: '/uploads/video_1.mp4', title: 'Butterflies' }] }]]
+  const urls = []
+  const { scope, conversation: c } = setup({ agent: true, taskCheckMs: 5, storage: { getItem: () => saved, setItem() {} },
+    fetchImpl: async url => { urls.push(url); return Response.json({ tasks: url.includes('msg_1') ? reports.shift() ?? [] : [] }) } })
+  try {
+    const reply = c.messages.value.at(-1)
+    await waitFor(() => reply.steps[0].detail === '仍在后台生成')
+    assert.equal(reply.steps[0].status, 'running')
+    assert.equal(c.messages.value[1].steps[0].settled, true)  // Declined: asked once, then left alone.
+    await waitFor(() => reply.videos.length === 1)
+    assert.deepEqual(reply.videos[0], { url: '/uploads/video_1.mp4', title: 'Butterflies', artifactId: 'a1' })
+    assert.equal(reply.steps[0].status, 'completed')
+    assert.equal(reply.steps[0].summary, '已生成 5 秒视频')
+    assert.equal(c.notice.value, '视频已生成。')
+    await new Promise(resolve => setTimeout(resolve, 30))
+    assert.deepEqual(urls, ['/api/v1/agent/msg_0/tasks', '/api/v1/agent/msg_1/tasks', '/api/v1/agent/msg_1/tasks'])
+  } finally { scope.stop() }
+})
+
 test('stopping a pending request exits busy state and persists a stopped reply', async () => {
   const { scope, conversation: c, data } = setup({ fetchImpl: (url, init) => new Promise((resolve, reject) => {
     init.signal.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')))

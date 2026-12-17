@@ -120,6 +120,11 @@ MIGRATIONS: tuple[str, ...] = (
         updated_at REAL NOT NULL
     );
     """,
+    # 2 (2026-12-16): the language of the turn that started a task, for the step summary written
+    # when the task finishes after its turn has stopped.
+    """
+    ALTER TABLE tasks ADD COLUMN lang TEXT NOT NULL DEFAULT 'zh-CN';
+    """,
 )
 
 

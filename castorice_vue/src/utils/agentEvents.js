@@ -134,6 +134,37 @@ export function applyAgentEvent(reply, event) {
   return reply
 }
 
+// A video can finish after its turn stopped (the page reloaded, the turn was stopped, the backend
+// restarted). The backend keeps following it and stores it with the turn; the page asks
+// GET /api/v1/agent/{turnId}/tasks about each video step that does not show a result yet.
+export function videoStepsToCheck(messages) {
+  return messages.flatMap(message => message.role === 'assistant' && message.turnId
+    ? (message.steps || []).filter(step => step.tool === 'generate_video' && step.status !== 'completed' && !step.settled)
+      .map(step => ({ message, step }))
+    : [])
+}
+
+// Folds the backend's report on a step's task into the reply; true once nothing more will change.
+export function applyStepTask(reply, step, task, lang = 'zh-CN') {
+  if (!task) {  // No task was started: the step was declined, or stopped before the video was requested.
+    Object.assign(step, { settled: true, status: step.status === 'running' ? 'cancelled' : step.status })
+    return true
+  }
+  if (!task.done) {
+    Object.assign(step, { status: 'running', progress: null, detail: lang === 'en-US' ? 'Still rendering in the background' : '仍在后台生成' })
+    return false
+  }
+  Object.assign(step, { settled: true, status: task.step_status || step.status, summary: task.summary ?? step.summary, detail: '',
+    artifacts: task.artifacts.map(item => item.id) })
+  if (step.status === 'completed') step.progress = 1
+  for (const artifact of task.artifacts) {
+    if (artifact.kind === 'video' && !reply.videos?.some(video => video.url === artifact.uri)) {
+      (reply.videos ||= []).push({ url: artifact.uri, title: artifact.title, artifactId: artifact.id })
+    }
+  }
+  return true
+}
+
 export function formatCost(amount, currency, lang = 'zh-CN') {
   if (amount === null || amount === undefined) return ''
   const value = amount < 0.01 && amount > 0 ? '<0.01' : amount.toFixed(2)

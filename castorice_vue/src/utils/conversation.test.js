@@ -36,6 +36,14 @@ test('refresh restores draft, attachments, backup and interrupted partial output
   assert.equal(restored.attachments.length, 1)
   assert.deepEqual(restored.backup, turns)
 })
+test('the running steps of an interrupted turn are restored as stopped', () => {
+  const data = new Map()
+  const storage = { getItem: key => data.get(key), setItem: (key, value) => data.set(key, value) }
+  writeConversation(storage, 'agent', { messages: [{ role: 'user', content: 'q' }], streaming: { role: 'assistant', content: '',
+    steps: [{ id: 's1', status: 'completed' }, { id: 's2', status: 'running' }] } })
+  assert.deepEqual(readConversation(storage, 'agent').messages.at(-1).steps.map(step => step.status), ['completed', 'cancelled'])
+})
+
 test('corrupt or inaccessible storage does not crash or erase the old data', () => {
   assert.ok(readConversation({ getItem: () => '{bad json' }, 'chat').error)
   assert.ok(readConversation({ getItem() { throw Error('denied') } }, 'chat').error)

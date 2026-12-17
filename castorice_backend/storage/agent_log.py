@@ -5,6 +5,10 @@
 `TurnRecord.record()`: steps, approvals, citations and artifacts are written as they happen;
 the text, reasoning and usage when the turn ends. If the stream stops without `message.end`
 (the window closed), `TurnRecord.close()` stores what arrived, with status `cancelled`.
+
+Background tasks (video generation) can outlive their turn. A task is *unsettled* while its stored
+step does not show its outcome: it is still running at DashScope, or it finished after the turn
+stopped waiting. `finish_task()` stores a late outcome in the step and the turn's artifacts.
 """
 from __future__ import annotations
 
@@ -20,6 +24,11 @@ from .database import Database
 MAX_JSON = 64 * 1024
 """Step input and output above this size are stored shortened."""
 TITLE_LENGTH = 60
+FINAL_TASK_STATUSES = frozenset({'SUCCEEDED', 'FAILED', 'CANCELED', 'UNKNOWN'})
+"""DashScope task states that never change again."""
+_FINAL = "('SUCCEEDED', 'FAILED', 'CANCELED', 'UNKNOWN')"
+_UNSETTLED = f"(t.status NOT IN {_FINAL} OR s.status IN ('running', 'cancelled'))"
+"""SQL over a task `t` joined with its step `s`."""
 
 
 def _dump(value: Any) -> str | None:
@@ -33,6 +42,12 @@ def _dump(value: Any) -> str | None:
 
 def _load(data: str | None) -> Any:
     return json.loads(data) if data else None
+
+
+def _task(row: Any) -> dict[str, Any]:
+    task = dict(row)
+    task['input'], task['result'] = _load(task['input']), _load(task['result'])
+    return task
 
 
 def _title(prompt: str) -> str:
@@ -66,16 +81,61 @@ class AgentLog:
                        ('approved' if approved else 'declined', self._clock(), message_id, approval_id))
 
     def save_task(self, task_id: str, kind: str, status: str, *, message_id: str | None = None, step_id: str | None = None,
-                  input: Any = None, result: Any = None, error: str | None = None) -> None:
-        """Creates or updates a background task; fields left as None keep their stored value."""
+                  input: Any = None, result: Any = None, error: str | None = None, lang: str | None = None) -> None:
+        """Creates or updates a background task; fields left as None keep their stored value, and so
+        does a final status."""
         now = self._clock()
         with self.database.transaction() as db:
             db.execute(
-                'INSERT INTO tasks (id, kind, status, message_id, step_id, input, result, error, created_at, updated_at) '
-                'VALUES (?, ?, ?, (SELECT id FROM messages WHERE id = ?), ?, ?, ?, ?, ?, ?) '
-                'ON CONFLICT (id) DO UPDATE SET status = excluded.status, updated_at = excluded.updated_at, '
-                'result = COALESCE(excluded.result, result), error = COALESCE(excluded.error, error)',
-                (task_id, kind, status, message_id, step_id, _dump(input) or '{}', _dump(result), error, now, now))
+                'INSERT INTO tasks (id, kind, status, message_id, step_id, input, result, error, lang, created_at, updated_at) '
+                "VALUES (?, ?, ?, (SELECT id FROM messages WHERE id = ?), ?, ?, ?, ?, COALESCE(?, 'zh-CN'), ?, ?) "
+                f'ON CONFLICT (id) DO UPDATE SET status = CASE WHEN status IN {_FINAL} THEN status ELSE excluded.status END, '
+                'updated_at = excluded.updated_at, result = COALESCE(excluded.result, result), error = COALESCE(excluded.error, error)',
+                (task_id, kind, status, message_id, step_id, _dump(input) or '{}', _dump(result), error, lang, now, now))
+
+    def close_interrupted_turns(self) -> int:
+        """At startup: turns still marked running were cut off when the backend stopped. They are stored
+        as cancelled, like a turn whose page went away. Returns how many."""
+        now = self._clock()
+        running = "SELECT id FROM messages WHERE role = 'assistant' AND status = 'running'"
+        with self.database.transaction() as db:
+            db.execute(f"UPDATE steps SET status = 'cancelled', finished_at = ? WHERE status = 'running' AND message_id IN ({running})",
+                       (now,))
+            db.execute(f"UPDATE approvals SET decision = 'expired', decided_at = ? WHERE decision = 'pending' AND message_id IN ({running})",
+                       (now,))
+            return db.execute("UPDATE messages SET status = 'cancelled', finished_at = ? WHERE role = 'assistant' AND status = 'running'",
+                              (now,)).rowcount
+
+    def finish_task(self, task_id: str, status: str, *, step_status: str, summary: str, result: Any = None,
+                    error: str | None = None, output: Any = None, artifacts: Sequence[Mapping[str, str]] = ()) -> bool:
+        """Stores the outcome of a task that ended after its turn stopped waiting: the task, its step and
+        the step's artifacts ({'kind', 'uri', 'title'}). False if the turn is gone or the step already
+        shows a result."""
+        now = self._clock()
+        with self.database.transaction() as db:
+            db.execute('UPDATE tasks SET status = ?, result = COALESCE(?, result), error = COALESCE(?, error), updated_at = ? '
+                       'WHERE id = ?', (status, _dump(result), error, now, task_id))
+            step = db.execute('SELECT t.message_id, t.step_id, s.status FROM tasks t JOIN steps s '
+                              'ON s.message_id = t.message_id AND s.id = t.step_id WHERE t.id = ?', (task_id,)).fetchone()
+            if step is None or step['status'] == 'completed':
+                return False
+            message_id = step['message_id']
+            taken = {row[0] for row in db.execute('SELECT id FROM artifacts WHERE message_id = ?', (message_id,))}
+            artifact_ids = []
+            for artifact in artifacts:
+                number = len(taken) + 1
+                while f'a{number}' in taken:
+                    number += 1
+                artifact_ids.append(f'a{number}')
+                taken.add(f'a{number}')
+                db.execute('INSERT INTO artifacts (message_id, id, kind, uri, title, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+                           (message_id, f'a{number}', artifact['kind'], artifact['uri'], artifact.get('title', ''), now))
+            db.execute("UPDATE steps SET status = ?, summary = ?, output = COALESCE(?, output), artifacts = ?, detail = '', "
+                       "progress = CASE WHEN ? = 'completed' THEN 1 ELSE progress END, finished_at = ? WHERE message_id = ? AND id = ?",
+                       (step_status, summary, _dump(output), json.dumps(artifact_ids), step_status, now, message_id, step['step_id']))
+            db.execute('UPDATE conversations SET updated_at = ? WHERE id = (SELECT conversation_id FROM messages WHERE id = ?)',
+                       (now, message_id))
+        return True
 
     # ------------------------------------------------------------ reading
     def spent_since(self, since: float, currency: str = 'CNY') -> Decimal:
@@ -87,11 +147,34 @@ class AgentLog:
 
     def task(self, task_id: str) -> dict[str, Any] | None:
         rows = self.database.query('SELECT * FROM tasks WHERE id = ?', (task_id,))
-        if not rows:
-            return None
-        task = dict(rows[0])
-        task['input'], task['result'] = _load(task['input']), _load(task['result'])
-        return task
+        return _task(rows[0]) if rows else None
+
+    def unsettled_tasks(self, message_id: str | None = None) -> list[dict[str, Any]]:
+        """Tasks whose stored step does not show their outcome yet, oldest first; only those of one turn
+        when `message_id` is given. A running turn's tasks count too, so call this at startup or after
+        the turn has ended. Tasks of deleted conversations are left out."""
+        where, parameters = ('AND t.message_id = ?', (message_id,)) if message_id is not None else ('', ())
+        rows = self.database.query('SELECT t.* FROM tasks t JOIN steps s ON s.message_id = t.message_id AND s.id = t.step_id '
+                                   f'WHERE {_UNSETTLED} {where} ORDER BY t.created_at, t.rowid', parameters)
+        return [_task(row) for row in rows]
+
+    def message_tasks(self, message_id: str) -> list[dict[str, Any]]:
+        """A turn's background tasks with what its steps show of them, for a page that lost the turn's
+        stream. `done` is false while the task is unsettled."""
+        rows = self.database.query(
+            f'SELECT t.id, t.kind, t.status, t.step_id, t.error, s.status AS step_status, s.summary, s.artifacts, '
+            f'(s.id IS NOT NULL AND {_UNSETTLED}) AS unsettled FROM tasks t '
+            'LEFT JOIN steps s ON s.message_id = t.message_id AND s.id = t.step_id WHERE t.message_id = ? ORDER BY t.created_at, t.rowid',
+            (message_id,))
+        artifacts = {row['id']: dict(row) for row in self.database.query(
+            'SELECT id, kind, uri, title FROM artifacts WHERE message_id = ?', (message_id,))}
+        tasks = []
+        for row in rows:
+            task = dict(row)
+            task['artifacts'] = [artifacts[item] for item in _load(task['artifacts']) or [] if item in artifacts]
+            task['done'] = not task.pop('unsettled')
+            tasks.append(task)
+        return tasks
 
     def conversations(self, limit: int = 50, offset: int = 0) -> list[dict[str, Any]]:
         rows = self.database.query(

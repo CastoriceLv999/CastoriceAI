@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { AGENT_TOOLS, CLOUD_ONLY_CHOICES, applyAgentEvent, choiceAvailable, formatCost, isLocalAgent, newAgentReply, toolsFor, toolTitle } from './agentEvents.js'
+import { AGENT_TOOLS, CLOUD_ONLY_CHOICES, applyAgentEvent, applyStepTask, choiceAvailable, formatCost, isLocalAgent, newAgentReply, toolsFor, toolTitle, videoStepsToCheck } from './agentEvents.js'
 import { CHART_URI_PREFIX } from './chart.js'
 
 const apply = (reply, ...events) => { for (const event of events) applyAgentEvent(reply, event); return reply }
@@ -91,4 +91,28 @@ test('a local Agent model cannot use the tools that run on DashScope', () => {
     assert.equal(choiceAvailable(choice, true), false, choice)
     assert.equal(choiceAvailable(choice, false), true, choice)
   }
+})
+
+test('video steps without a result are checked until the backend reports one', () => {
+  const step = (id, status, extra = {}) => ({ id, tool: 'generate_video', status, summary: '', ...extra })
+  const reply = { role: 'assistant', turnId: 'msg_1', videos: [], steps: [step('v1', 'cancelled'), step('v2', 'completed'), step('v3', 'failed', { settled: true }),
+    { id: 's1', tool: 'web_search', status: 'cancelled' }] }
+  const messages = [{ role: 'user', content: 'q' }, reply, { role: 'assistant', steps: [step('v4', 'running')] }]
+  assert.deepEqual(videoStepsToCheck(messages).map(item => item.step.id), ['v1'])
+
+  const [{ step: video }] = videoStepsToCheck(messages)
+  assert.equal(applyStepTask(reply, video, { done: false }, 'en-US'), false)
+  assert.equal(video.status, 'running')
+  assert.equal(video.detail, 'Still rendering in the background')
+  const done = { done: true, step_status: 'completed', summary: 'Generated a 5-second video', artifacts: [{ id: 'a2', kind: 'video', uri: '/uploads/v.mp4', title: '' }] }
+  assert.equal(applyStepTask(reply, video, done), true)
+  assert.equal(applyStepTask(reply, video, done), true)
+  assert.deepEqual(reply.videos, [{ url: '/uploads/v.mp4', title: '', artifactId: 'a2' }])
+  assert.deepEqual([video.status, video.summary, video.progress, video.detail, video.artifacts, video.settled],
+    ['completed', 'Generated a 5-second video', 1, '', ['a2'], true])
+  assert.deepEqual(videoStepsToCheck(messages), [])
+
+  const never = step('v5', 'running')
+  assert.equal(applyStepTask(reply, never, undefined), true)
+  assert.deepEqual([never.status, never.settled], ['cancelled', true])
 })

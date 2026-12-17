@@ -1,12 +1,14 @@
 import { ref, watch, onScopeDispose } from 'vue'
 import { checkedResponse, readEvents } from '../utils/stream.js'
 import { readConversation, writeConversation, replayConversation, requestFiles, validMessages } from '../utils/conversation.js'
-import { applyAgentEvent, newAgentReply, toolsFor } from '../utils/agentEvents.js'
+import { applyAgentEvent, applyStepTask, newAgentReply, toolsFor, videoStepsToCheck } from '../utils/agentEvents.js'
 
 // After asking the backend to stop a turn, wait this long for its last events before dropping the connection.
 const CANCEL_GRACE_MS = 5000
+// How often to ask about a video that is still rendering after its turn stopped.
+const TASK_CHECK_MS = 10000
 
-export function useConversation({ storageKey, agent = false, settings, storage, fetchImpl = (...args) => fetch(...args) }) {
+export function useConversation({ storageKey, agent = false, settings, storage, fetchImpl = (...args) => fetch(...args), taskCheckMs = TASK_CHECK_MS }) {
   let localStore = storage
   try { localStore ??= globalThis.localStorage } catch {}
   const loaded = localStore ? readConversation(localStore, storageKey) : { messages: [], attachments: [], draft: '', backup: null, error: '浏览器不允许保存会话，当前内容只能保留到页面关闭。' }
@@ -22,6 +24,10 @@ export function useConversation({ storageKey, agent = false, settings, storage, 
   let controller
   let timer
   let cancelTimer
+  let taskTimer
+  let taskCheck = null
+  let checkAgain = false
+  let disposed = false
   function persist() {
     clearTimeout(timer)
     timer = null
@@ -39,6 +45,36 @@ export function useConversation({ storageKey, agent = false, settings, storage, 
   const page = typeof window === 'undefined' ? null : window
   page?.addEventListener('pagehide', persist)
   page?.addEventListener('beforeunload', persist)
+
+  // A video can finish after its turn stopped. The backend stores it with the turn, and the page asks
+  // until each video step shows a result, then announces it.
+  async function followVideos() {
+    clearTimeout(taskTimer)
+    const pending = videoStepsToCheck(messages.value)
+    const english = settings?.()?.language === 'en-US'
+    let waiting = false
+    for (const turnId of new Set(pending.map(item => item.message.turnId))) {
+      let tasks
+      try {
+        tasks = (await (await checkedResponse(await fetchImpl(`/api/v1/agent/${encodeURIComponent(turnId)}/tasks`))).json()).tasks
+      } catch { waiting = true; continue }
+      for (const { message, step } of pending.filter(item => item.message.turnId === turnId)) {
+        const task = tasks.find(item => item.step_id === step.id)
+        if (!applyStepTask(message, step, task, english ? 'en-US' : 'zh-CN')) waiting = true
+        else if (task) notice.value = step.status === 'completed' ? (english ? 'The video is ready.' : '视频已生成。') : (english ? 'The video could not be generated.' : '视频生成失败。')
+      }
+    }
+    if (waiting && !disposed) taskTimer = setTimeout(checkVideos, taskCheckMs)
+  }
+  function checkVideos() {
+    if (!agent || disposed) return Promise.resolve()
+    if (taskCheck) { checkAgain = true; return taskCheck }
+    taskCheck = followVideos().finally(() => {
+      taskCheck = null
+      if (checkAgain) { checkAgain = false; checkVideos() }
+    })
+    return taskCheck
+  }
 
   const history = () => messages.value.filter(message => !message.isError && !message.isAgentError && !(message.isStopped && !message.content)).map(({ role, content }) => ({ role, content }))
   const post = (url, body) => fetchImpl(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, ...(body ? { body: JSON.stringify(body) } : {}) })
@@ -116,6 +152,7 @@ export function useConversation({ storageKey, agent = false, settings, storage, 
       controller = null
       isBusy.value = false
     }
+    checkVideos()
   }
   // While an agent turn runs, a new message steers it: it reaches the model before its next request.
   async function steer(text) {
@@ -169,6 +206,7 @@ export function useConversation({ storageKey, agent = false, settings, storage, 
     backup.value = null
     conversationId.value = null
     persist()
+    checkVideos()
   }
   function clear() { loadSession([]) }
   // An agent turn is asked to stop, so the backend closes its steps; the connection is dropped if it does not end soon.
@@ -184,6 +222,7 @@ export function useConversation({ storageKey, agent = false, settings, storage, 
     }
     current?.abort()
   }
-  onScopeDispose(() => { persist(); controller?.abort(); clearTimeout(timer); clearTimeout(cancelTimer); page?.removeEventListener('pagehide', persist); page?.removeEventListener('beforeunload', persist) })
+  onScopeDispose(() => { disposed = true; persist(); controller?.abort(); clearTimeout(timer); clearTimeout(cancelTimer); clearTimeout(taskTimer); page?.removeEventListener('pagehide', persist); page?.removeEventListener('beforeunload', persist) })
+  checkVideos()
   return { messages, attachments, draft, backup, streamingMsg, isBusy, saveError, notice, conversationId, send, steer, decide, editMessage, regenerate, restorePrevious, loadSession, clear, stop, persist }
 }

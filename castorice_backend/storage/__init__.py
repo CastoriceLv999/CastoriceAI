@@ -7,7 +7,7 @@
 The database is `castorice.db` in the data folder (CASTORICE_DATA_DIR). Uses only the
 standard library's sqlite3.
 """
-from .agent_log import AgentLog, TurnRecord
+from .agent_log import FINAL_TASK_STATUSES, AgentLog, TurnRecord
 from .database import MIGRATIONS, Database
 
-__all__ = ['MIGRATIONS', 'AgentLog', 'Database', 'TurnRecord']
+__all__ = ['FINAL_TASK_STATUSES', 'MIGRATIONS', 'AgentLog', 'Database', 'TurnRecord']

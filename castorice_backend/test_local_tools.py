@@ -17,7 +17,7 @@ from pydantic_ai.usage import RequestUsage
 from agent import events as ev
 from agent.api import agent_router, conversations_router
 from agent.engine import Turn, TurnLimits
-from agent.local_tools import Passage, VideoTask, local_tools
+from agent.local_tools import Passage, VideoTask, VideoTasks, local_tools
 from agent.pricing import ModelPrice, image_price, money, price_for, video_price
 from agent.tools import BUILTIN_TOOLS, Attachment, ToolRegistry
 from providers.dashscope_responses import DEFAULT_BASE_URL
@@ -187,6 +187,104 @@ class GenerationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((end.status, end.summary), ('failed', '此步骤失败：The prompt was refused.'))
         self.assertEqual(of(events, 'usage')[0].cost, 0.0)  # A failed tool costs nothing.
         self.assertEqual((log.task('task-1')['status'], log.task('task-1')['error']), ('FAILED', 'The prompt was refused.'))
+
+
+class VideoTaskTests(unittest.IsolatedAsyncioTestCase):
+    """A video that is still rendering when its turn stops reaches the stored turn later (VideoTasks)."""
+
+    def setUp(self):
+        self.log = memory_log(self)
+
+    def stopped_turn(self, status='ABANDONED', *, message_id='msg_1', task_id='task-1', lang='zh-CN', killed=False):
+        """A stored video turn that stopped while its video rendered. `killed`: the backend stopped too, so
+        the turn is still marked running, with an approval nobody answered."""
+        record = self.log.start_turn(conversation_id=f'conv_{message_id}', message_id=message_id, prompt='Make a video')
+        record.record(ev.StepStart(step_id='call_1', tool='generate_video', label='正在生成视频', input={'prompt': 'x'}))
+        self.log.save_task(task_id, 'video', status, message_id=message_id, step_id='call_1', lang=lang,
+                           input={'prompt': 'Butterflies over a flower sea', 'duration': 5, 'resolution': '720P'})
+        if killed:
+            record.record(ev.ApprovalRequired(approval_id='apr_1', step_id='call_2', tool='generate_image', arguments_summary='x'))
+        else:
+            record.close()
+
+    def reply(self, message_id='msg_1'):
+        return self.log.conversation(f'conv_{message_id}')['messages'][1]
+
+    async def finished(self, tasks):
+        for _ in range(400):
+            if not tasks.following:
+                return
+            await asyncio.sleep(0.005)
+        self.fail(f'Still following {set(tasks.following)}')
+
+    async def test_a_restart_delivers_the_video_of_a_turn_cut_off_mid_render(self):
+        self.stopped_turn('RUNNING', killed=True)
+        tasks = VideoTasks(FakeServices(video=('RUNNING', 'SUCCEEDED')), self.log, poll_seconds=0)
+        self.assertEqual(tasks.resume(), 1)
+        await self.finished(tasks)
+
+        reply = self.reply()
+        self.assertEqual((reply['status'], [item['decision'] for item in reply['approvals']]), ('cancelled', ['expired']))
+        step = reply['steps'][0]
+        self.assertEqual((step['status'], step['summary'], step['artifacts'], step['progress']), ('completed', '已生成 5 秒视频', ['a1'], 1))
+        self.assertEqual(step['output'], {'video': '/uploads/video_1.mp4', 'duration': 5, 'resolution': '720P', 'task_id': 'task-1'})
+        self.assertEqual([(item['id'], item['kind'], item['uri'], item['title']) for item in reply['artifacts']],
+                         [('a1', 'video', '/uploads/video_1.mp4', 'Butterflies over a flower sea')])
+        task = self.log.task('task-1')
+        self.assertEqual((task['status'], task['result']), ('SUCCEEDED', {'uri': '/uploads/video_1.mp4'}))
+        self.log.save_task('task-1', 'video', 'ABANDONED')  # A late write from the old turn changes nothing.
+        self.assertEqual(self.log.task('task-1')['status'], 'SUCCEEDED')
+        self.assertEqual((self.log.unsettled_tasks(), tasks.resume()), ([], 0))
+
+    async def test_a_failed_video_ends_the_step_in_the_turns_language(self):
+        self.stopped_turn(lang='en-US')
+        tasks = VideoTasks(FakeServices(video=('FAILED',)), self.log, poll_seconds=0)
+        self.assertEqual(tasks.settle('msg_1'), 1)
+        await self.finished(tasks)
+        step = self.reply()['steps'][0]
+        self.assertEqual((step['status'], step['summary']), ('failed', 'Step failed: The prompt was refused.'))
+        self.assertEqual(self.reply()['artifacts'], [])
+        self.assertEqual((self.log.task('task-1')['status'], self.log.task('task-1')['error']), ('FAILED', 'The prompt was refused.'))
+
+    async def test_settle_takes_over_only_that_turns_unsettled_tasks_once(self):
+        self.stopped_turn(message_id='msg_1', task_id='task-1')
+        self.stopped_turn(message_id='msg_2', task_id='task-2')
+        services = FakeServices(video=('RUNNING',) * 1000)
+        tasks = VideoTasks(services, self.log, poll_seconds=0.001)
+        self.assertEqual((tasks.settle('msg_1'), tasks.settle('msg_1')), (1, 0))
+        self.assertEqual(tasks.following, {'task-1'})
+        await asyncio.sleep(0.02)
+        self.assertEqual(self.log.task('task-1')['status'], 'RUNNING')
+        await tasks.close()
+        self.assertEqual((tasks.following, tasks.settle('msg_2')), (frozenset(), 0))
+        # Stopping leaves both for the next start.
+        self.assertEqual([task['id'] for task in self.log.unsettled_tasks()], ['task-1', 'task-2'])
+
+    async def test_a_video_that_ended_just_before_its_turn_is_delivered_without_asking_again(self):
+        self.stopped_turn('SUCCEEDED')
+        self.log.save_task('task-1', 'video', 'SUCCEEDED', result={'uri': '/uploads/video_9.mp4'})
+        services = FakeServices(video=())
+        tasks = VideoTasks(services, self.log)
+        self.assertEqual(tasks.settle('msg_1'), 1)
+        self.assertEqual((tasks.following, services.calls), (frozenset(), []))
+        self.assertEqual([item['uri'] for item in self.reply()['artifacts']], ['/uploads/video_9.mp4'])
+
+    async def test_failed_status_checks_are_retried(self):
+        self.stopped_turn()
+        services = FakeServices(video=(ConnectionError('offline'), ConnectionError('offline'), 'SUCCEEDED'))
+        tasks = VideoTasks(services, self.log, poll_seconds=0.001)
+        with self.assertLogs('agent.local_tools', 'WARNING') as logs:
+            tasks.settle('msg_1')
+            await self.finished(tasks)
+        self.assertEqual(len(logs.records), 1)
+        self.assertEqual(self.reply()['steps'][0]['status'], 'completed')
+
+    async def test_tasks_of_deleted_conversations_are_left_alone(self):
+        self.stopped_turn()
+        self.log.delete_conversation('conv_msg_1')
+        tasks = VideoTasks(FakeServices(video=()), self.log)
+        self.assertEqual(tasks.resume(), 0)
+        self.assertIsNone(self.log.task('task-1')['message_id'])
 
 
 class CostCapTests(unittest.IsolatedAsyncioTestCase):

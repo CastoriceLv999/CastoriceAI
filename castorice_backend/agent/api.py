@@ -5,6 +5,8 @@ POST   /api/v1/agent/{message_id}/cancel             stop the turn
 POST   /api/v1/agent/{message_id}/steer              add a message before the next model request;
                                                      {"queued": false} means send it as a new message
 POST   /api/v1/agent/{message_id}/approvals/{id}     approve or decline a step
+GET    /api/v1/agent/{message_id}/tasks              the turn's background tasks (video), also after
+                                                     the turn ended; `done` once its step shows the result
 GET    /api/v1/agent/protocol                        event types, JSON schema and the tool list
 GET    /api/v1/conversations                         stored conversations, most recent first
 GET    /api/v1/conversations/{conversation_id}       one conversation with its steps, approvals,
@@ -12,7 +14,8 @@ GET    /api/v1/conversations/{conversation_id}       one conversation with its s
 DELETE /api/v1/conversations/{conversation_id}
 
 The `message_id` and `conversation_id` come from the turn's `message.start` event. Turns are
-stored in SQLite (storage/) as they stream.
+stored in SQLite (storage/) as they stream. A video that is still rendering when its turn ends is
+followed by `VideoTasks` (agent/local_tools.py), which this router starts and stops with the app.
 
 The Agent model is a DashScope model or a model on the local Ollama server, as the settings choose.
 A local model gets `local_registry`: the same tools without DashScope's built-in ones, plus a web
@@ -25,7 +28,8 @@ import logging
 import mimetypes
 import uuid
 from collections import OrderedDict
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from contextlib import asynccontextmanager
 from datetime import datetime
 from decimal import Decimal
 from typing import Any, Literal
@@ -37,6 +41,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from .events import EVENT_TYPES, PROTOCOL_VERSION, encode_sse, event_schema
+from .local_tools import VideoTasks
 from .pricing import ModelPrice, price_for
 from .tools import Attachment, ToolRegistry, ToolSpec, default_registry
 
@@ -81,6 +86,7 @@ def agent_router(
     log: Any = None,
     budget: Callable[[], Mapping[str, Any]] | None = None,
     inspect_local: Callable[[Mapping[str, Any]], Awaitable[list[str]]] | None = None,
+    video_tasks: VideoTasks | None = None,
 ) -> APIRouter:
     """`runtime` is Configuration.runtime; `file_store` is the upload index in main.py.
 
@@ -88,12 +94,24 @@ def agent_router(
     (by default `registry` without DashScope's built-in tools). `log` (storage.AgentLog) stores the
     turns; `budget` returns the cost caps from the settings, {'turn_cost_cap': CNY,
     'daily_cost_cap': CNY}, where 0 means no cap. `inspect_local` returns what a local model can do
-    (Ollama's /api/show capabilities); tests replace it.
+    (Ollama's /api/show capabilities); tests replace it. `video_tasks` follows the videos that turns
+    stopped waiting for; it resumes when the app starts and pauses when it stops.
     """
     registry = registry or default_registry()
     local_registry = local_registry or ToolRegistry(tool for tool in registry if tool.native is None)
     inspect_local = inspect_local or ollama_capabilities
-    router = APIRouter(prefix='/api/v1/agent')
+
+    @asynccontextmanager
+    async def lifespan(app: Any) -> AsyncIterator[None]:
+        if video_tasks is not None:
+            _safely(video_tasks.resume)
+        try:
+            yield
+        finally:
+            if video_tasks is not None:
+                await video_tasks.close()
+
+    router = APIRouter(prefix='/api/v1/agent', lifespan=lifespan)
     turns: dict[str, Any] = {}
     approved_tools: OrderedDict[str, set[str]] = OrderedDict()
 
@@ -165,6 +183,8 @@ def agent_router(
                 # Starlette may have cancelled this task; the shield lets Pydantic AI clean up.
                 with anyio.move_on_after(5, shield=True):
                     await events.aclose()
+                if video_tasks is not None:
+                    _safely(lambda: video_tasks.settle(turn.message_id))
 
         return StreamingResponse(stream(), media_type='text/event-stream',
                                  headers={'Cache-Control': 'no-cache', 'X-Accel-Buffering': 'no'})
@@ -185,6 +205,11 @@ def agent_router(
         if log is not None:
             _safely(lambda: log.approval_decided(message_id, approval_id, req.approved))
         return {'ok': True}
+
+    @router.get('/{message_id}/tasks')
+    async def turn_tasks(message_id: str) -> dict[str, Any]:
+        """For a page that lost the turn's stream: it reloaded, or the backend restarted."""
+        return {'tasks': await asyncio.to_thread(log.message_tasks, message_id) if log is not None else []}
 
     @router.get('/protocol')
     async def protocol(lang: Literal['zh-CN', 'en-US'] = 'zh-CN') -> dict[str, Any]:

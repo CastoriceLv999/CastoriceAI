@@ -32,7 +32,9 @@ export function readConversation(storage, key) {
     if (state.version !== 1 || !validMessages(state.messages)) throw new Error('保存的会话格式不正确')
     if (state.streaming && (state.streaming.role !== 'assistant' || typeof state.streaming.content !== 'string')) throw new Error('保存的生成内容格式不正确')
     const messages = [...state.messages]
-    if (state.streaming) messages.push({ ...state.streaming, isToolCalling: false, isStopped: true, isInterrupted: true, content: state.streaming.content || '上次生成已中断，请点击重新生成。' })
+    // The interrupted turn's running steps stopped with it (a video may still finish; see videoStepsToCheck).
+    const steps = Array.isArray(state.streaming?.steps) ? { steps: state.streaming.steps.map(step => step?.status === 'running' ? { ...step, status: 'cancelled' } : step) } : {}
+    if (state.streaming) messages.push({ ...state.streaming, ...steps, isToolCalling: false, isStopped: true, isInterrupted: true, content: state.streaming.content || '上次生成已中断，请点击重新生成。' })
     return {
       messages,
       attachments: Array.isArray(state.attachments) ? state.attachments.filter(file => file && typeof file.file_id === 'string' && typeof file.filename === 'string') : [],

@@ -4,7 +4,9 @@
 - `ocr_image`: Tesseract on an attached image. Automatic.
 - `generate_image`: qwen-image. Paid; asks once per conversation.
 - `generate_video`: wan video, a DashScope background task that the step waits for while
-  reporting progress. Paid and slow; asks every time, showing the estimated cost.
+  reporting progress. Paid and slow; asks every time, showing the estimated cost. If the turn
+  stops first, or the backend stops, `VideoTasks` follows the task and stores the video with the
+  turn (ROADMAP section 5: the video result survives a restart).
 
 The work itself is done by `LocalServices`, which main.py implements with the existing document
 index, Tesseract and the DashScope SDK; the tests pass fakes. Like tools.py, this module does
@@ -22,7 +24,7 @@ from typing import Any, Literal, Protocol
 from pydantic import BaseModel, Field
 
 from .pricing import CURRENCY, image_price, video_price
-from .text import text
+from .text import DEFAULT_LANGUAGE, text
 from .tools import Attachment, CostEstimate, Media, Rendered, Source, ToolContext, ToolError, ToolSpec
 
 logger = logging.getLogger(__name__)
@@ -77,6 +79,16 @@ class TaskLog(Protocol):
     """Where background tasks are recorded (storage.AgentLog), so a task outlives the turn."""
 
     def save_task(self, task_id: str, kind: str, status: str, **fields: Any) -> None: ...
+
+
+class TaskStore(TaskLog, Protocol):
+    """What `VideoTasks` needs from storage.AgentLog."""
+
+    def close_interrupted_turns(self) -> int: ...
+
+    def unsettled_tasks(self, message_id: str | None = None) -> list[dict[str, Any]]: ...
+
+    def finish_task(self, task_id: str, status: str, **fields: Any) -> bool: ...
 
 
 class SearchDocuments(BaseModel):
@@ -155,7 +167,7 @@ def local_tools(services: LocalServices, tasks: TaskLog | None = None, *,
     async def generate_video(context: ToolContext, args: GenerateVideo) -> dict[str, Any]:
         first_frame = attached(context, 'image', args.first_frame_file_id)[0].file_id if args.first_frame_file_id else None
         task_id = await services.submit_video(args, first_frame)
-        save_task(context, task_id, 'PENDING', input=args.model_dump(mode='json'))
+        save_task(context, task_id, 'PENDING', input=args.model_dump(mode='json'), lang=context.lang)
         await context.progress(0.02, text(context.lang, 'video.queued'))
         started, status, errors = time.monotonic(), 'PENDING', 0
         try:
@@ -185,8 +197,8 @@ def local_tools(services: LocalServices, tasks: TaskLog | None = None, *,
                           else text(context.lang, 'video.queued'))
                 await context.progress(min(0.95, 0.05 + 0.9 * elapsed / VIDEO_EXPECTED_SECONDS), detail)
         except asyncio.CancelledError:
-            # The turn was stopped or the step timed out. DashScope finishes the task anyway; the
-            # record keeps its id so the video can still be fetched.
+            # The turn was stopped or the step timed out. DashScope finishes the task anyway; once
+            # the turn has ended, VideoTasks follows it and stores the video with the turn.
             save_task(context, task_id, 'ABANDONED')
             raise
 
@@ -254,3 +266,102 @@ def _render_video(output: Any, arguments: Mapping[str, Any], lang: str) -> Rende
     title = _quote(arguments.get('prompt', ''))[:60]
     return Rendered(text(lang, 'video.done', seconds=output['duration']),
                     media=(Media('video', uri=output['video'], title=title),), output=output)
+
+
+# ---------------------------------------------------------------- tasks that outlive their turn
+FINAL_VIDEO_STATUSES = frozenset({'SUCCEEDED', 'FAILED', 'CANCELED', 'UNKNOWN'})
+MAX_RETRY_SECONDS = 300.0
+"""Failed status checks are retried at growing intervals up to this one."""
+
+
+class VideoTasks:
+    """Follows the video tasks whose turn stopped waiting for them, and stores each outcome with its turn.
+
+    A turn that ends early (the page closed, the user stopped it, the step timed out) hands its
+    unfinished tasks over through `settle()`. At startup, `resume()` takes over what the previous run
+    of the backend left. DashScope keeps a task for 24 hours and then reports it as UNKNOWN, which
+    ends it like a failure. Call the methods on the event loop.
+    """
+
+    def __init__(self, services: LocalServices, log: TaskStore, *, poll_seconds: float = 8.0) -> None:
+        self._services = services
+        self._log = log
+        self._poll_seconds = poll_seconds
+        self._following: dict[str, asyncio.Task[None]] = {}
+        self._closed = False
+
+    @property
+    def following(self) -> frozenset[str]:
+        """The ids of the tasks being checked now."""
+        return frozenset(self._following)
+
+    def resume(self) -> int:
+        """At startup: stores the turns the backend was running when it stopped as cancelled, and takes
+        over their tasks. Returns how many tasks were taken over."""
+        self._closed = False
+        self._log.close_interrupted_turns()
+        return self._take_over(self._log.unsettled_tasks())
+
+    def settle(self, message_id: str) -> int:
+        """After a turn has ended: takes over the tasks it stopped waiting for."""
+        return self._take_over(self._log.unsettled_tasks(message_id))
+
+    async def close(self) -> None:
+        """Stops checking. The tasks stay unsettled in the log, for the next start."""
+        self._closed = True
+        running = list(self._following.values())
+        for job in running:
+            job.cancel()
+        await asyncio.gather(*running, return_exceptions=True)
+
+    def _take_over(self, tasks: Sequence[Mapping[str, Any]]) -> int:
+        count = 0
+        for task in tasks:
+            if self._closed or task['kind'] != 'video' or task['id'] in self._following:
+                continue
+            count += 1
+            if task['status'] in FINAL_VIDEO_STATUSES:  # It ended just before its turn did.
+                result = task.get('result') or {}
+                self._deliver(task, VideoTask(task['id'], task['status'], uri=result.get('uri'), message=task.get('error') or ''))
+            else:
+                self._following[task['id']] = asyncio.get_running_loop().create_task(self._follow(task), name=f'video task {task["id"]}')
+        return count
+
+    async def _follow(self, task: Mapping[str, Any]) -> None:
+        task_id, status, errors = task['id'], task['status'], 0
+        try:
+            while True:
+                try:
+                    found = await self._services.video_status(task_id)
+                except Exception as exc:  # Retried; the task keeps running at DashScope.
+                    errors += 1
+                    if errors == 1:
+                        logger.warning('Could not check video task %s, will retry: %s', task_id, exc)
+                    await asyncio.sleep(min(self._poll_seconds * 2 ** errors, MAX_RETRY_SECONDS))
+                    continue
+                errors = 0
+                if found.status in FINAL_VIDEO_STATUSES:
+                    self._deliver(task, found)
+                    return
+                if found.status != status:
+                    status = found.status
+                    self._log.save_task(task_id, 'video', status)
+                await asyncio.sleep(self._poll_seconds)
+        except Exception:
+            logger.exception('Stopped following video task %s', task_id)
+        finally:
+            self._following.pop(task_id, None)
+
+    def _deliver(self, task: Mapping[str, Any], found: VideoTask) -> None:
+        lang, arguments = task.get('lang') or DEFAULT_LANGUAGE, task.get('input') or {}
+        if found.status == 'SUCCEEDED' and found.uri:
+            output = {'video': found.uri, 'duration': arguments.get('duration'), 'resolution': arguments.get('resolution'),
+                      'task_id': task['id']}
+            rendered = _render_video(output, arguments, lang)
+            self._log.finish_task(task['id'], 'SUCCEEDED', step_status='completed', summary=rendered.summary,
+                                  result={'uri': found.uri}, output=output,
+                                  artifacts=[{'kind': media.kind, 'uri': media.uri, 'title': media.title} for media in rendered.media])
+        else:
+            reason = found.message or text(lang, 'video.failed')
+            self._log.finish_task(task['id'], found.status, step_status='failed', summary=text(lang, 'step.failed', reason=reason),
+                                  error=found.message or None)

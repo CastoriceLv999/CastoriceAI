@@ -12,7 +12,7 @@ from agent_tools import build_request, agent_events
 from agent.api import agent_router, conversations_router
 from agent.charts import CHART_TOOL
 from agent.web_search import hybrid_web_search
-from agent.local_tools import Passage, VideoTask, local_tools
+from agent.local_tools import Passage, VideoTask, VideoTasks, local_tools
 from agent.tools import BUILTIN_TOOLS, ToolError, ToolRegistry
 from storage import AgentLog, Database
 from configuration import Configuration
@@ -1153,14 +1153,18 @@ class AgentServices:
         return VideoTask(task_id, status, uri=await proxy_video_url(url) if url else None)
 
 
-agent_local_tools = local_tools(AgentServices(), tasks=agent_log)
+agent_services = AgentServices()
+agent_local_tools = local_tools(agent_services, tasks=agent_log)
+# Videos still rendering when their turn ends, or when the backend stops, are stored with the turn later.
+agent_video_tasks = VideoTasks(agent_services, agent_log)
 agent_registry = ToolRegistry([*BUILTIN_TOOLS, *agent_local_tools, CHART_TOOL])
 # A model on the local Ollama server cannot use DashScope's built-in tools; its web searches go to
 # the DashScope model chosen as 'web_search' in the settings.
 local_agent_registry = ToolRegistry([hybrid_web_search(lambda: configuration.runtime('web_search')), *agent_local_tools, CHART_TOOL])
 # Pydantic AI loads on the first agent turn, not here.
 app.include_router(agent_router(configuration.runtime, file_store, instructions=AGENT_INSTRUCTIONS, registry=agent_registry,
-                                local_registry=local_agent_registry, log=agent_log, budget=lambda: configuration.value['budget']))
+                                local_registry=local_agent_registry, log=agent_log, budget=lambda: configuration.value['budget'],
+                                video_tasks=agent_video_tasks))
 app.include_router(conversations_router(agent_log))
 
 if __name__ == "__main__":
