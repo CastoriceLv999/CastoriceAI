@@ -108,7 +108,8 @@ Model permissions and quota are managed in the user's Alibaba Cloud account.
 Video requests can incur charges; the verification below did not submit any.
 
 Uploaded files live in `castorice_backend/uploads`; their metadata is stored in
-`castorice_backend/upload_index.json` outside the public static directory.
+`castorice_backend/upload_index.json` outside the public static directory. When
+`CASTORICE_DATA_DIR` is set, these, `settings.json` and `castorice.db` live there instead.
 Keep both when backing up. Older uploads made before indexing was implemented
 may need to be uploaded again. Browser history remains in localStorage.
 This remains a local single-user application; run one backend worker for the
@@ -122,7 +123,8 @@ in-memory RAG and video task caches. Video tasks do not survive a backend restar
 ```
 
 The backend tests mock model calls, including video submission, and run with a
-placeholder API key, so they never use real quota. GitHub Actions runs the same
+placeholder API key, so they never use real quota. They keep their settings, uploads
+and database in a temporary folder of their own, so they never open the app's data. GitHub Actions runs the same
 checks on a clean Windows machine for every push and pull request
 (`.github/workflows/ci.yml`).
 

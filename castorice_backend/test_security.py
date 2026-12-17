@@ -6,6 +6,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from fastapi.testclient import TestClient
+import isolated_data  # noqa: F401  Before main: the tests get a data folder of their own.
 import main
 
 

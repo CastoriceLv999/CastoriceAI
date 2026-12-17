@@ -9,9 +9,20 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from fastapi.testclient import TestClient
+import isolated_data  # Before main: the tests get a data folder of their own.
 import main
 from configuration import Configuration
 from agent_tools import build_request, agent_events
+
+
+class TestDataFolder(unittest.TestCase):
+    def test_the_tests_have_a_data_folder_of_their_own(self):
+        """Otherwise main.py opens, and migrates, the dev backend's settings, uploads and castorice.db."""
+        folder = isolated_data.DATA_DIR
+        self.assertNotEqual(main.DATA_DIR.resolve(), main.BASE_DIR)
+        for path in (main.DATA_DIR, main.UPLOAD_DIR.parent, main.FILE_INDEX.parent, main.configuration.path.parent,
+                     Path(main.agent_log.database.path).parent):
+            self.assertEqual(Path(path).resolve(), folder)
 
 
 class Regressions(unittest.TestCase):

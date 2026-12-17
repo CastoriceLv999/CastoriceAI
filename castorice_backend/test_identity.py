@@ -4,6 +4,7 @@ from unittest.mock import patch
 
 os.environ.setdefault('DASHSCOPE_API_KEY', 'offline-test-key')
 
+import isolated_data  # noqa: F401  Before main: the tests get a data folder of their own.
 import main
 from identity import AGENT_INSTRUCTIONS
 
