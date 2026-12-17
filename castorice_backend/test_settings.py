@@ -13,7 +13,7 @@ from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 from PIL import Image
 
-from configuration import Configuration, protect, validate_url
+from configuration import MAX_FOLDERS, Configuration, protect, validate_url
 from settings_api import settings_router
 from local_chat import chat_events, compatible_messages
 
@@ -99,6 +99,62 @@ class SettingsTests(unittest.TestCase):
         older = Configuration(self.root).public()
         del older['budget']  # A client that does not know the caps keeps them.
         self.assertEqual(self.config.save(older)['budget']['turn_cost_cap'], 2.5)
+
+    def test_agent_folders_validate_and_persist(self):
+        data = self.config.public()
+        self.assertEqual(data['folders'], [])
+        granted = self.root / '资料'
+        granted.mkdir()
+        bad = ['relative\\folder', str(self.root / 'missing'), 'x' * 1001, 5, '', '   ', str(Path(self.root.anchor)), '//server/share']
+        if os.name == 'nt':
+            bad += ['\\\\server\\share', 'C:relative']
+        for value in bad + [None]:
+            invalid = self.config.public()
+            invalid['folders'] = [value] if value is not None else 'not a list'
+            with self.assertRaises(HTTPException, msg=repr(value)):
+                self.config.save(invalid)
+        too_many = self.config.public()
+        too_many['folders'] = [str(granted)] * (MAX_FOLDERS + 1)
+        with self.assertRaises(HTTPException):
+            self.config.save(too_many)
+        data['folders'] = [str(granted), str(granted) + os.sep, f'"{granted}"']
+        self.assertEqual(self.config.save(data)['folders'], [str(granted)])
+        self.assertEqual(Configuration(self.root).public()['folders'], [str(granted)])
+        granted.rmdir()  # A folder granted earlier stays when it goes missing, so other settings can still be saved.
+        self.assertEqual(self.config.save(self.config.public())['folders'], [str(granted)])
+        older = self.config.public()
+        del older['folders']  # A client that does not know the folders keeps them.
+        self.assertEqual(self.config.save(older)['folders'], [str(granted)])
+        cleared = self.config.public()
+        cleared['folders'] = []
+        self.assertEqual(self.config.save(cleared)['folders'], [])
+
+    def test_always_allow_adds_a_folder(self):
+        data = self.config.public()
+        data['connections'][0]['api_key'] = 'test-private-key-123'
+        stale = self.config.save(data)  # A settings page still open from before.
+        granted = self.root / '资料'
+        granted.mkdir()
+        self.assertTrue(self.config.grant_folder(str(granted)))
+        self.assertTrue(self.config.grant_folder(str(granted) + os.sep))  # Already granted: nothing changes.
+        self.assertEqual((self.config.public()['folders'], self.config.public()['revision']), ([str(granted)], stale['revision'] + 1))
+        reloaded = Configuration(self.root)
+        self.assertEqual((reloaded.public()['folders'], reloaded.connection('bailian')['api_key']), ([str(granted)], 'test-private-key-123'))
+        self.assertNotIn('test-private-key-123', self.config.path.read_text(encoding='utf-8'))
+        for bad in (str(self.root / 'missing'), str(Path(self.root.anchor)), 'relative', '//server/share'):
+            self.assertFalse(self.config.grant_folder(bad), bad)
+        with self.assertRaises(HTTPException) as error:  # Saving the stale page would drop the folder again.
+            self.config.save(stale)
+        self.assertEqual(error.exception.status_code, 409)
+        with patch('configuration.MAX_FOLDERS', 3):  # A full list, kept small for the test.
+            full = self.config.public()
+            full['folders'] = [str(self.root / f'folder {index}') for index in range(3)]
+            for folder in full['folders']:
+                Path(folder).mkdir()
+            self.config.save(full)
+            self.assertFalse(self.config.grant_folder(str(granted)))
+        self.assertEqual(self.config.public()['folders'], full['folders'])
+        self.assertEqual(MAX_FOLDERS, 1000)
 
     def test_invalid_appearance_does_not_overwrite_config(self):
         data=self.config.public()

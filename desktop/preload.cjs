@@ -5,4 +5,5 @@ contextBridge.exposeInMainWorld('castoriceDesktop', {
   openLogs: () => ipcRenderer.invoke('castorice:desktop', 'logs'),
   restart: () => ipcRenderer.invoke('castorice:desktop', 'restart'),
   resetWindow: () => ipcRenderer.invoke('castorice:desktop', 'reset-window'),
+  pickFolder: () => ipcRenderer.invoke('castorice:desktop', 'pick-folder'),
 });

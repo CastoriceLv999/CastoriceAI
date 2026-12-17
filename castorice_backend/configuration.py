@@ -21,6 +21,11 @@ AGENT_PROVIDERS = ('dashscope', 'ollama')
 # Agent cost caps in CNY (agent/pricing.py); 0 means no cap.
 DEFAULT_BUDGET = {'turn_cost_cap': 10.0, 'daily_cost_cap': 50.0}
 MAX_BUDGET = 100_000
+# Folders the Agent's file tools may read (agent/files.py). A folder covers its subfolders. Each one
+# costs about 1.3 ms of checks once per Agent reply on Windows (1,000 folders: about 1.3 s), and the
+# model's instructions name only the first 30.
+MAX_FOLDERS = 1000
+MAX_FOLDER_LENGTH = 1000
 
 def protect(value, decrypt=False):
     if not value:
@@ -53,6 +58,35 @@ def validate_url(value):
         raise HTTPException(400, '云端地址必须使用 HTTPS；HTTP 仅用于本机服务')
     return value.rstrip('/')
 
+def validate_folders(value, granted=()):
+    """The folders the Agent may read, normalized and without duplicates. A folder must be a local,
+    absolute, existing folder, and not a whole drive. A folder that was granted before is kept even if
+    it is missing now (on an unplugged drive, say), so it does not block saving other settings."""
+    if not isinstance(value, list) or len(value) > MAX_FOLDERS:
+        raise HTTPException(400, f'最多可以授权 {MAX_FOLDERS} 个文件夹')
+    known = {os.path.normcase(os.path.normpath(folder)) for folder in granted}
+    folders, seen = [], set()
+    for raw in value:
+        if not isinstance(raw, str) or not raw.strip() or len(raw) > MAX_FOLDER_LENGTH or any(ord(char) < 32 for char in raw):
+            raise HTTPException(400, '文件夹路径无效')
+        folder = raw.strip().strip('"')
+        if folder.startswith(('\\\\', '//', '\\/', '/\\')):
+            raise HTTPException(400, f'不能授权网络路径，请选择本机文件夹：{folder}')
+        folder = os.path.normpath(folder)
+        path = Path(folder)
+        if not path.is_absolute():
+            raise HTTPException(400, f'请填写文件夹的完整路径，例如 D:\\资料：{folder}')
+        if path.parent == path:
+            raise HTTPException(400, f'不能授权整个磁盘，请选择其中的文件夹：{folder}')
+        key = os.path.normcase(folder)
+        if key in seen:
+            continue
+        if key not in known and not path.is_dir():
+            raise HTTPException(400, f'文件夹不存在：{folder}')
+        seen.add(key)
+        folders.append(folder)
+    return folders
+
 class Configuration:
     def __init__(self, directory):
         self.path = Path(directory) / 'settings.json'
@@ -65,7 +99,7 @@ class Configuration:
                            'background_mode': 'default', 'background_asset': '', 'background_color': '#100b25', 'background_fit': 'cover', 'background_dim': 0, 'background_blur': 0,
                            'pause_hidden': True, 'reduce_motion': False, 'font_size': 16, 'music_enabled': True, 'music_volume': 0.45,
                            'send_key': 'enter', 'system_prompt': ''},
-            'budget': dict(DEFAULT_BUDGET)}
+            'budget': dict(DEFAULT_BUDGET), 'folders': []}
         # Shown to the settings page, which offers a module's default again when it moves back to DashScope.
         self.default_models = {name: route['model'] for name, route in self.value['modules'].items()}
         if self.path.exists():
@@ -77,6 +111,9 @@ class Configuration:
                 self.value['modules'] = {**defaults, **self.value['modules']}
                 self.value['appearance'].update(loaded.get('appearance', {}))
                 self.value['budget'].update({key: value for key, value in loaded.get('budget', {}).items() if key in DEFAULT_BUDGET})
+                folders = loaded.get('folders')
+                if isinstance(folders, list):
+                    self.value['folders'] = [folder for folder in folders if isinstance(folder, str)][:MAX_FOLDERS]
             except (ValueError, OSError, TypeError):
                 raise RuntimeError('设置文件无法读取，请先备份并检查 settings.json')
 
@@ -166,13 +203,34 @@ class Configuration:
             for key, value in budget.items():
                 if type(value) not in (int, float) or not math.isfinite(value) or not 0 <= value <= MAX_BUDGET:
                     raise HTTPException(400, f'费用上限须为 0 到 {MAX_BUDGET} 之间的数字（0 表示不限制）')
+            folders = validate_folders(incoming['folders'], self.value['folders']) if 'folders' in incoming else list(self.value['folders'])
             candidate = {'revision': self.value['revision'] + 1, 'connections': connections, 'modules': {k: {'connection': modules[k]['connection'], 'model': modules[k]['model'].strip()} for k in MODULES}, 'appearance': appearance,
-                         'budget': {key: float(value) for key, value in budget.items()}}
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            temporary = self.path.with_suffix('.tmp')
-            temporary.write_text(json.dumps(candidate, ensure_ascii=False, indent=2), encoding='utf-8')
-            if os.name != 'nt':
-                temporary.chmod(0o600)
-            temporary.replace(self.path)
-            self.value = candidate
+                         'budget': {key: float(value) for key, value in budget.items()}, 'folders': folders}
+            self._write(candidate)
         return self.public()
+
+    def grant_folder(self, folder):
+        """Adds a folder the Agent may read without asking, as "Always allow" on its approval card
+        does, and saves the settings. False if it cannot be added: the list is full, or the folder is
+        not a local folder. The revision changes, so a settings page still editing the old list gets
+        a conflict instead of removing the folder again."""
+        with self.lock:
+            current = list(self.value['folders'])
+            key = os.path.normcase(os.path.normpath(str(folder)))
+            if any(os.path.normcase(os.path.normpath(item)) == key for item in current):
+                return True
+            try:
+                folders = validate_folders([*current, str(folder)], current)
+            except HTTPException:
+                return False
+            self._write({**self.value, 'revision': self.value['revision'] + 1, 'folders': folders})
+        return True
+
+    def _write(self, candidate):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = self.path.with_suffix('.tmp')
+        temporary.write_text(json.dumps(candidate, ensure_ascii=False, indent=2), encoding='utf-8')
+        if os.name != 'nt':
+            temporary.chmod(0o600)
+        temporary.replace(self.path)
+        self.value = candidate

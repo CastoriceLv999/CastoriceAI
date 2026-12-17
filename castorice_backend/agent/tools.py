@@ -11,8 +11,8 @@ Every tool also declares:
 - an optional cost estimate;
 - a renderer that turns its result into a step summary, citations and artifacts.
 
-The DashScope tools are here; the tools that run on this computer are in local_tools.py. This
-module does not import Pydantic AI, so tool code does not depend on the engine.
+The DashScope tools are here; the tools that run on this computer are in local_tools.py, charts.py
+and files.py. This module does not import Pydantic AI, so tool code does not depend on the engine.
 """
 from __future__ import annotations
 
@@ -55,13 +55,34 @@ class ToolContext(Protocol):
     async def progress(self, progress: float | None = None, detail: str = '') -> None:
         """Report progress on the step timeline (`step.progress`)."""
 
+    turn_state: dict[str, Any]
+    """Kept for the rest of the turn and shared by all tools, such as what the user declined."""
+    session_state: dict[str, Any]
+    """Kept for the rest of the conversation while the backend runs, such as what the user allowed
+    "for this session"."""
+
     def charge(self, amount: Decimal) -> None:
         """Record money the tool has spent, in CNY like the prices. It counts toward the turn's cost
         and the cost caps whether or not the tool then succeeds, and replaces the tool's cost estimate."""
 
+    async def approve(self, summary: str, *, choices: Sequence[str] = (),
+                      always: Callable[[], bool | None] | None = None) -> str:
+        """Ask the user before doing something the tool's approval policy does not cover, and wait.
+        `summary` is what the approval card shows. The tool's timeout stops while the user decides.
+        Raises `ToolDeclined` if the user says no or does not answer in time.
+
+        Without `choices` the card offers "approve" and this returns 'once'. With `choices`, a subset
+        of ('always', 'session') where 'always' needs 'session', it offers those instead and returns
+        the one chosen. `always()` runs when the user picks 'always', before the answer returns, to
+        save the permission; if it returns False or raises, the answer becomes 'session'."""
+
 
 class ToolError(Exception):
     """A failure the user can understand. The message goes to the step summary and to the model."""
+
+
+class ToolDeclined(Exception):
+    """The user said no to `ToolContext.approve()`. The step ends as declined, which is not a failure."""
 
 
 @dataclass(frozen=True)
@@ -134,6 +155,9 @@ class ToolSpec:
     """Offered only when the user attached a document."""
     default: bool = True
     """Offered when the request does not name its tools."""
+    instructions: Callable[[str], str | None] | None = None
+    """(language) -> a note added to the model's instructions when the tool is offered, read at the
+    start of each turn; tools that return the same note add it once."""
 
     def __post_init__(self) -> None:
         if (self.native is None) == (self.handler is None):

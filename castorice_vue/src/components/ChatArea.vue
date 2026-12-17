@@ -48,7 +48,11 @@
               <p v-if="approval.cost">{{ label('预计费用约 ', 'Estimated cost: about ') }}{{ formatCost(approval.cost.amount, approval.cost.currency, lang) }}{{ label('（估算，按设置中的费用上限检查）', ' (estimate; checked against the cost caps in Settings)') }}</p>
               <p v-if="approval.error" class="approval-error" role="alert">{{ approval.error }}</p>
               <div class="approval-actions">
-                <button type="button" :disabled="approval.state !== 'pending'" @click="emit('approve', { approvalId: approval.id, approved: true })">{{ label('批准', 'Approve') }}</button>
+                <template v-if="approval.choices?.length">
+                  <button v-if="approval.choices.includes('always')" type="button" :disabled="approval.state !== 'pending'" @click="emit('approve', { approvalId: approval.id, approved: true, scope: 'always' })">{{ label('始终允许', 'Always allow') }}</button>
+                  <button v-if="approval.choices.includes('session')" type="button" :disabled="approval.state !== 'pending'" @click="emit('approve', { approvalId: approval.id, approved: true, scope: 'session' })">{{ label('仅本次会话允许', 'Allow for this session') }}</button>
+                </template>
+                <button v-else type="button" :disabled="approval.state !== 'pending'" @click="emit('approve', { approvalId: approval.id, approved: true })">{{ label('批准', 'Approve') }}</button>
                 <button type="button" :disabled="approval.state !== 'pending'" @click="emit('approve', { approvalId: approval.id, approved: false })">{{ label('拒绝', 'Decline') }}</button>
               </div>
             </div>
@@ -290,7 +294,7 @@ button:disabled { opacity: .35; cursor: not-allowed; }
 .approval-card { margin: 8px 0 12px; padding: 12px 14px; border: 1px solid #cfb6ff66; border-radius: 12px; background: #2a2142cc; color: #eee6fb; font-size: 13px; display: flex; flex-direction: column; gap: 8px; }
 .approval-card p { margin: 0; color: #d9cfee; }
 .approval-card .approval-error { color: #ffb4ad; }
-.approval-actions { display: flex; gap: 8px; }
+.approval-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .approval-actions button { border: 1px solid #cfb6ff66; background: #b79ae72a; color: #f2eaff; border-radius: 8px; padding: 6px 14px; cursor: pointer; }
 .approval-actions button:last-child { background: transparent; }
 .agent-notice { display: block; margin-top: 6px; color: #ffd9a8; }

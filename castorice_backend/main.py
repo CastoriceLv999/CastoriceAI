@@ -11,11 +11,12 @@ from typing import Literal
 from agent_tools import build_request, agent_events
 from agent.api import agent_router, conversations_router
 from agent.charts import CHART_TOOL
+from agent.files import file_tools
 from agent.web_search import hybrid_web_search
 from agent.local_tools import Passage, VideoTask, VideoTasks, local_tools
 from agent.tools import BUILTIN_TOOLS, ToolError, ToolRegistry
 from storage import AgentLog, Database
-from configuration import Configuration
+from configuration import MAX_FOLDERS, Configuration
 from identity import AGENT_INSTRUCTIONS, SEARCH_NOTICE, chat_prompt
 from settings_api import settings_router
 from local_chat import chat_events
@@ -1157,10 +1158,15 @@ agent_services = AgentServices()
 agent_local_tools = local_tools(agent_services, tasks=agent_log)
 # Videos still rendering when their turn ends, or when the backend stops, are stored with the turn later.
 agent_video_tasks = VideoTasks(agent_services, agent_log)
-agent_registry = ToolRegistry([*BUILTIN_TOOLS, *agent_local_tools, CHART_TOOL])
+# Read-only file access: granted folders open at once, other locations ask the user first, and
+# "Always allow" adds the folder to the settings. The settings file itself stays unreadable.
+agent_file_tools = file_tools(lambda: configuration.value['folders'], extract_document_text, protected=(configuration.path,),
+                              grant=configuration.grant_folder, max_folders=MAX_FOLDERS)
+agent_registry = ToolRegistry([*BUILTIN_TOOLS, *agent_local_tools, *agent_file_tools, CHART_TOOL])
 # A model on the local Ollama server cannot use DashScope's built-in tools; its web searches go to
 # the DashScope model chosen as 'web_search' in the settings.
-local_agent_registry = ToolRegistry([hybrid_web_search(lambda: configuration.runtime('web_search')), *agent_local_tools, CHART_TOOL])
+local_agent_registry = ToolRegistry([hybrid_web_search(lambda: configuration.runtime('web_search')), *agent_local_tools,
+                                     *agent_file_tools, CHART_TOOL])
 # Pydantic AI loads on the first agent turn, not here.
 app.include_router(agent_router(configuration.runtime, file_store, instructions=AGENT_INSTRUCTIONS, registry=agent_registry,
                                 local_registry=local_agent_registry, log=agent_log, budget=lambda: configuration.value['budget'],
@@ -1169,4 +1175,6 @@ app.include_router(conversations_router(agent_log))
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=8000)
+    # This computer only: Agent tools read local files and this API answers their approval requests,
+    # so it must not be reachable from the network.
+    uvicorn.run(app, host="127.0.0.1", port=8000)

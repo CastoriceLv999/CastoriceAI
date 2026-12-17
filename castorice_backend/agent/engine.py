@@ -19,7 +19,11 @@ answers or one of these controls stops it:
 - Steering: `steer(text)` adds a user message to the next model request. If the model has just
   answered, the message starts one more request. Once no request can follow (the last step is
   running, or the turn is ending), `steer()` returns False and the message should be sent as a new turn.
-- Approval: a tool whose policy asks first emits `approval.required` and waits for `decide()`.
+- Approval: a tool whose policy asks first emits `approval.required` and waits for `decide()`. A
+  function tool can also ask while it runs (`ToolContext.approve()`), such as before it opens a folder
+  the user has not granted; its timeout stops while the user decides. Such a request may offer wider
+  choices than "approve": "always" (the tool saves the permission) and "session" (it lasts for the
+  conversation, in `ToolContext.session_state`). A declined step is not a failure.
 """
 from __future__ import annotations
 
@@ -28,7 +32,7 @@ import json
 import logging
 import re
 import uuid
-from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from typing import Any, TypeVar
@@ -75,12 +79,16 @@ from providers.ollama_responses import DEFAULT_OLLAMA_URL, OllamaResponsesModel
 from . import events as ev
 from .text import language, text
 from .pricing import ModelPrice, money
-from .tools import Attachment, CostEstimate, Rendered, ToolSpec
+from .tools import Attachment, CostEstimate, Rendered, ToolDeclined, ToolSpec
 
 logger = logging.getLogger(__name__)
 
 MAX_REASON_LENGTH = 300
 MAX_SUMMARY_ARGUMENTS = 500
+MAX_APPROVAL_SUMMARY = 2000
+"""For the text a tool shows on its own approval card, which can name two paths."""
+CHOICES = ('always', 'session')
+"""What `ToolContext.approve()` can offer besides "deny", widest first."""
 # Ollama's answer when a request does not fit the model's context window (checked with 0.40.22).
 _CONTEXT_FULL = re.compile(r'request \((\d+) tokens\) exceeds the available context size \((\d+) tokens\)')
 
@@ -129,6 +137,17 @@ class CastoriceApprovalRequest(CustomEvent, ui=False):
     approval_id: str
     arguments_summary: str
     cost_estimate: CostEstimate | None = None
+    choices: tuple[str, ...] = ()
+
+
+@dataclass
+class _Approval:
+    """An `approval.required` waiting for `decide()`. The future gets the decision: 'once', 'session'
+    or 'always', or None for no."""
+
+    future: asyncio.Future[str | None]
+    choices: tuple[str, ...] = ()
+    always: Callable[[], bool | None] | None = None
 
 
 @dataclass
@@ -140,6 +159,11 @@ class _ToolContext:
     message_id: str
     attachments: Sequence[Attachment]
     _run: RunContext[Any]
+    turn_state: dict[str, Any] = field(default_factory=dict)
+    session_state: dict[str, Any] = field(default_factory=dict)
+    _ask: Callable[[str, tuple[str, ...], Callable[[], bool | None] | None], Awaitable[str | None]] | None = None
+    deadline: asyncio.Timeout | None = None
+    """The tool's timeout, which `approve()` stops while the user decides."""
     charged: Decimal | None = None
 
     async def progress(self, progress: float | None = None, detail: str = '') -> None:
@@ -147,6 +171,24 @@ class _ToolContext:
 
     def charge(self, amount: Decimal) -> None:
         self.charged = (self.charged or Decimal(0)) + amount
+
+    async def approve(self, summary: str, *, choices: Sequence[str] = (),
+                      always: Callable[[], bool | None] | None = None) -> str:
+        choices = tuple(choice for choice in CHOICES if choice in choices)
+        if 'always' in choices and 'session' not in choices:
+            raise ValueError('"always" needs "session" too, for when saving the permission fails')
+        loop, deadline, left = asyncio.get_running_loop(), self.deadline, None
+        if deadline is not None and not deadline.expired() and deadline.when() is not None:
+            left = max(deadline.when() - loop.time(), 0.0)
+            deadline.reschedule(None)
+        try:
+            decision = await self._ask(summary, choices, always) if self._ask is not None else None
+        finally:
+            if deadline is not None and left is not None and not deadline.expired():
+                deadline.reschedule(loop.time() + left)
+        if decision is None:
+            raise ToolDeclined(summary)
+        return decision
 
 
 @dataclass
@@ -226,6 +268,7 @@ class Turn:
         limits: TurnLimits | None = None,
         price: ModelPrice | None = None,
         approved_tools: set[str] | None = None,
+        session_state: dict[str, Any] | None = None,
         message_id: str | None = None,
         conversation_id: str | None = None,
     ) -> None:
@@ -245,16 +288,19 @@ class Turn:
         self._price = price
         # Tools approved under the 'once' policy. The caller shares one set per conversation.
         self._approved_tools = approved_tools if approved_tools is not None else set()
+        # What tools keep for the conversation (`ToolContext.session_state`); the caller shares one per conversation.
+        self._session_state = session_state if session_state is not None else {}
         self._run: Any = None
         self._started = False
         self._finished = False
         self._cancel_requested = False
         self._last_request = False  # No model request can follow the current one.
         self._steering: list[str] = []
-        self._approvals: dict[str, asyncio.Future[bool]] = {}
+        self._approvals: dict[str, _Approval] = {}
         self._failures: dict[str, int] = {}
         self._steps: dict[str, _Step] = {}
         self._declined: set[str] = set()
+        self._tool_state: dict[str, Any] = {}
         self._rendered: dict[str, Rendered] = {}
         self._citations: dict[tuple[Any, ...], str] = {}
         self._artifact_count = 0
@@ -280,13 +326,26 @@ class Turn:
         self._steering.append(message)
         return True
 
-    def decide(self, approval_id: str, approved: bool) -> bool:
-        """Answer an `approval.required` event. False if there is no such pending approval."""
-        future = self._approvals.get(approval_id)
-        if future is None or future.done():
-            return False
-        future.set_result(approved)
-        return True
+    def decide(self, approval_id: str, approved: bool, scope: str | None = None) -> str | None:
+        """Answer an `approval.required` event. Returns the decision: 'declined', 'once' for a plain
+        approval, or the `scope` chosen from the event's `choices` ('session' when none is given), or
+        None if there is no such pending approval. Raises ValueError for a scope the event does not offer.
+
+        "always" calls the tool's `always` hook first, so the permission is saved before this returns;
+        if saving fails, the decision becomes 'session'."""
+        pending = self._approvals.get(approval_id)
+        if pending is None or pending.future.done():
+            return None
+        if not approved:
+            pending.future.set_result(None)
+            return 'declined'
+        if scope is not None and scope not in pending.choices:
+            raise ValueError(f'This approval does not offer {scope!r}.')
+        decision = (scope or 'session') if pending.choices else 'once'
+        if decision == 'always' and pending.always is not None and not _saved(pending.always):
+            decision = 'session'
+        pending.future.set_result(decision)
+        return decision
 
     # ------------------------------------------------------------ the loop
     async def events(self) -> AsyncIterator[ev._Event]:
@@ -315,8 +374,8 @@ class Turn:
         finally:
             self._finished = True
             self._run = None
-            for future in self._approvals.values():
-                future.cancel()
+            for pending in self._approvals.values():
+                pending.future.cancel()
         for out in self._close_open_steps():
             yield out
         if error is not None:
@@ -337,12 +396,20 @@ class Turn:
                      retries=self._limits.max_consecutive_failures - 1, name='castorice')
 
     def _full_instructions(self) -> str | None:
-        if not self._attachments:
-            return self._instructions
-        files = '\n'.join(f'- {item.filename} ({text(self._lang, f"kind.{item.kind}")}, file_id: {item.file_id})'
-                          for item in self._attachments)
-        note = text(self._lang, 'attachments.list', files=files)
-        return f'{self._instructions}\n\n{note}' if self._instructions else note
+        notes = [self._instructions] if self._instructions else []
+        for spec in self._tools.values():
+            try:
+                note = spec.instructions(self._lang) if spec.instructions else None
+            except Exception:  # A tool's note is a help, not a reason to fail the turn.
+                logger.exception('Instructions of tool %s failed', spec.name)
+                continue
+            if note and note not in notes:
+                notes.append(note)
+        if self._attachments:
+            files = '\n'.join(f'- {item.filename} ({text(self._lang, f"kind.{item.kind}")}, file_id: {item.file_id})'
+                              for item in self._attachments)
+            notes.append(text(self._lang, 'attachments.list', files=files))
+        return '\n\n'.join(notes) or None
 
     def _user_prompt(self) -> str | list[Any]:
         if not self._images:
@@ -430,10 +497,13 @@ class Turn:
                 self._declined.add(call_id)
                 raise ToolFailed(text(self._lang, 'tool.declined'))
             seconds = spec.timeout or self._limits.tool_timeout
-            context = _ToolContext(call_id, self._lang, self.message_id, self._attachments, ctx)
+            context = _ToolContext(call_id, self._lang, self.message_id, self._attachments, ctx,
+                                   turn_state=self._tool_state, session_state=self._session_state,
+                                   _ask=lambda summary, choices, always: self._ask(
+                                       ctx, _clip(summary, MAX_APPROVAL_SUMMARY), choices=choices, always=always))
             try:
                 try:
-                    async with asyncio.timeout(seconds):
+                    async with asyncio.timeout(seconds) as context.deadline:
                         output = await spec.handler(context, parsed)
                 finally:
                     # Money a tool reports spending counts even if it then fails or is cancelled.
@@ -443,6 +513,9 @@ class Turn:
                 raise
             except TimeoutError:
                 reason = text(self._lang, 'reason.timeout', seconds=f'{seconds:g}')
+            except ToolDeclined:
+                self._declined.add(call_id)
+                raise ToolFailed(text(self._lang, 'tool.declined')) from None
             except ToolFailed as exc:
                 reason = exc.message
             except Exception as exc:  # A tool's error goes back to the model as its result.
@@ -464,22 +537,28 @@ class Turn:
                        estimate: CostEstimate | None) -> bool:
         if spec.approval == 'auto' or (spec.approval == 'once' and spec.name in self._approved_tools):
             return True
-        approval_id = f'apr_{uuid.uuid4().hex[:16]}'
-        future: asyncio.Future[bool] = asyncio.get_running_loop().create_future()
-        self._approvals[approval_id] = future
-        summary = json.dumps(arguments.model_dump(mode='json'), ensure_ascii=False)
-        try:
-            await ctx.emit(CastoriceApprovalRequest(approval_id=approval_id, cost_estimate=estimate,
-                                                    arguments_summary=_shorten(summary, MAX_SUMMARY_ARGUMENTS)))
-            async with asyncio.timeout(self._limits.approval_timeout):
-                approved = await future
-        except TimeoutError:
-            approved = False
-        finally:
-            self._approvals.pop(approval_id, None)
+        summary = _clip(json.dumps(arguments.model_dump(mode='json'), ensure_ascii=False), MAX_SUMMARY_ARGUMENTS)
+        approved = await self._ask(ctx, summary, estimate) is not None
         if approved and spec.approval == 'once':
             self._approved_tools.add(spec.name)
         return approved
+
+    async def _ask(self, ctx: RunContext[Any], summary: str, estimate: CostEstimate | None = None, *,
+                   choices: tuple[str, ...] = (), always: Callable[[], bool | None] | None = None) -> str | None:
+        """Emits `approval.required` for the running tool call and waits for `decide()`. Returns the
+        decision, or None for no; no answer within `approval_timeout` counts as no."""
+        approval_id = f'apr_{uuid.uuid4().hex[:16]}'
+        pending = _Approval(asyncio.get_running_loop().create_future(), choices, always)
+        self._approvals[approval_id] = pending
+        try:
+            await ctx.emit(CastoriceApprovalRequest(approval_id=approval_id, cost_estimate=estimate,
+                                                    arguments_summary=summary, choices=choices))
+            async with asyncio.timeout(self._limits.approval_timeout):
+                return await pending.future
+        except TimeoutError:
+            return None
+        finally:
+            self._approvals.pop(approval_id, None)
 
     def _failed_twice(self, tool: str, reason: str) -> str:
         spec = self._tools.get(tool) or self._native.get(tool)
@@ -522,6 +601,7 @@ class Turn:
                 approval_id=event.approval_id, step_id=event.tool_call_id or '',
                 tool=step.tool if step else event.tool_name or '', arguments_summary=event.arguments_summary,
                 cost_estimate=ev.CostEstimate(amount=float(estimate.amount), currency=estimate.currency) if estimate else None,
+                choices=list(event.choices) or None,
             )
 
     def _open_step(self, step_id: str, spec: ToolSpec | None, tool: str, arguments: dict[str, Any]) -> Iterator[ev._Event]:
@@ -726,7 +806,21 @@ def _reason(content: Any) -> str:
 
 
 def _shorten(value: str, limit: int = MAX_REASON_LENGTH) -> str:
-    value = ' '.join(value.split())
+    return _clip(' '.join(value.split()), limit)
+
+
+def _saved(always: Callable[[], bool | None]) -> bool:
+    """Runs a tool's "always" hook; False if it could not save the permission."""
+    try:
+        return always() is not False
+    except Exception:
+        logger.exception('Saving an "always allow" permission failed')
+        return False
+
+
+def _clip(value: str, limit: int) -> str:
+    """Caps the length but keeps line breaks and spaces, as in an approval card's question and path."""
+    value = value.strip()
     return value if len(value) <= limit else value[: limit - 1] + '…'
 
 

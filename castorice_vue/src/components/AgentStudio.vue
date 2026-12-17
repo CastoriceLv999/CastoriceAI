@@ -12,7 +12,7 @@
     <p v-if="saveError" class="save-warning" role="alert">{{ saveError }}</p>
     <p v-if="notice || uploadError" class="save-warning" role="status">{{ uploadError || notice }}</p>
     <ChatArea v-model:messages="messages" :streaming-msg="streamingMsg" :busy="isProcessing" :can-restore="!!backup"
-      @edit-message="editMessage" @regenerate="regenerate" @restore-previous="restorePrevious" @approve="decide($event.approvalId, $event.approved)" />
+      @edit-message="editMessage" @regenerate="regenerate" @restore-previous="restorePrevious" @approve="approve" />
   </div>
 </template>
 
@@ -21,6 +21,7 @@ import { ref, computed, inject, watch } from 'vue'
 import ChatInput from './ChatInput.vue'
 import ChatArea from './ChatArea.vue'
 import { useConversation } from '../composables/useConversation.js'
+import { loadApplicationSettings } from '../composables/useApplicationSettings.js'
 
 const props = defineProps({
   externalDisabled: Boolean,
@@ -45,6 +46,7 @@ const i18n = {
     placeholderSearch_image: '描述想找的图片，例如：适合做 PPT 封面的科技感背景图……',
     placeholderImage_search: '上传参考图并描述需求，例如：找与这张图相似风格的风景图……',
     placeholderDocuments: '上传文档后提问，例如：这份报告的主要结论是什么？',
+    placeholderFiles: '询问本机上的文件，例如：找出 D:\\资料 中最新的报告并总结要点。未授权的位置会先请你确认……',
     placeholderImage_gen: '描述想生成的图片，例如：月光下的紫色蝴蝶花海……',
     placeholderVideo_gen: '描述想生成的视频，例如：蝴蝶飞过花海的 5 秒镜头……',
     placeholderBusy: '回复进行中：现在发送的消息会在下一步前交给模型',
@@ -63,6 +65,7 @@ const i18n = {
     placeholderSearch_image: 'Describe the image you want, e.g. tech background for a PPT cover…',
     placeholderImage_search: 'Upload a reference image and describe, e.g. find similar landscape photos…',
     placeholderDocuments: 'Upload a document and ask, e.g. what are the main conclusions of this report?',
+    placeholderFiles: 'Ask about files on this computer, e.g. summarize the newest report in D:\\Reports. Folders not granted in Settings need your approval…',
     placeholderImage_gen: 'Describe the image to generate, e.g. purple butterflies over a moonlit flower sea…',
     placeholderVideo_gen: 'Describe the video to generate, e.g. a 5-second shot of butterflies over flowers…',
     placeholderBusy: 'A reply is running: a message sent now reaches the model before its next step',
@@ -90,6 +93,11 @@ const {
   settings: () => ({ tool: props.agentTool, language: currentLang.value }) })
 const isUploading = ref(false)
 const uploadError = ref('')
+
+// "Always allow" saved a folder in the settings before answering; reload them so the settings page shows it.
+async function approve({ approvalId, approved, scope }) {
+  if (await decide(approvalId, approved, scope) === 'always') loadApplicationSettings()
+}
 
 const openPreview = url => preview?.value?.open?.(url)
 watch(messages, value => emit('session-update', { messages: value, lastTool: value.findLast(message => message.role === 'user')?.agentTool || props.agentTool }), { deep: true, immediate: true })

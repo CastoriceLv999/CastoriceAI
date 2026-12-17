@@ -13,6 +13,7 @@ export const AGENT_TOOLS = Object.freeze({
   search_image: ['search_images'],
   image_search: ['find_similar_image'],
   documents: ['search_documents'],
+  files: ['list_folder', 'read_file'],
   image_gen: ['generate_image'],
   video_gen: ['generate_video'],
 })
@@ -24,7 +25,8 @@ export const CLOUD_ONLY_CHOICES = Object.freeze(['web_extract', 'code', 'search_
 export const AGENT_TOOL_CHOICES = Object.freeze([
   ['auto', '智能选择', 'Auto'], ['search', '联网搜索', 'Web search'], ['web_extract', '网页读取', 'Read web pages'],
   ['code', '代码工具', 'Code'], ['chart', '绘制图表', 'Chart'], ['search_image', '文字搜图', 'Image search'], ['image_search', '以图搜图', 'Similar images'],
-  ['documents', '文档检索', 'Documents'], ['image_gen', '生成图片', 'Generate images'], ['video_gen', '生成视频', 'Generate a video'],
+  ['documents', '文档检索', 'Documents'], ['files', '本机文件', 'My files'], ['image_gen', '生成图片', 'Generate images'],
+  ['video_gen', '生成视频', 'Generate a video'],
 ])
 
 const TOOL_TITLES = {
@@ -32,7 +34,7 @@ const TOOL_TITLES = {
   search_images: ['图片搜索', 'Image search'], find_similar_image: ['以图搜图', 'Similar image search'],
   search_documents: ['文档检索', 'Document search'], ocr_image: ['图片文字识别', 'Image text recognition'],
   generate_image: ['图片生成', 'Image generation'], generate_video: ['视频生成', 'Video generation'],
-  create_chart: ['图表绘制', 'Chart'],
+  create_chart: ['图表绘制', 'Chart'], list_folder: ['文件夹浏览', 'Folder listing'], read_file: ['文件读取', 'File reading'],
 }
 
 const MAX_SAVED_OUTPUT = 4000
@@ -95,8 +97,9 @@ export function applyAgentEvent(reply, event) {
       break
     }
     case 'approval.required':
+      // `choices` ('always', 'session') replace the plain "approve" button, as for folders the Agent may not read yet.
       reply.approvals.push({ id: event.approval_id, stepId: event.step_id, tool: event.tool,
-        summary: event.arguments_summary, cost: event.cost_estimate ?? null, state: 'pending', error: '' })
+        summary: event.arguments_summary, cost: event.cost_estimate ?? null, choices: event.choices ?? null, state: 'pending', error: '' })
       break
     case 'citation':
       reply.citations.push({ id: event.id, sourceType: event.source_type, title: event.title, url: event.url ?? null,

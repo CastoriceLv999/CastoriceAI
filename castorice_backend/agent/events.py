@@ -95,6 +95,9 @@ class ApprovalRequired(_Event):
     tool: str
     arguments_summary: str
     cost_estimate: CostEstimate | None = None
+    choices: list[Literal['always', 'session']] | None = None
+    """Set when the request offers these instead of a plain "approve": 'always' (the permission is
+    saved) and 'session' (it lasts for the conversation). The answer names one as its `scope`."""
 
 
 class Citation(_Event):

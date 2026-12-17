@@ -426,13 +426,21 @@ class ApprovalTests(unittest.IsolatedAsyncioTestCase):
         tool = order_tool(lookup, approval='always', risk='paid',
                           estimate_cost=lambda args: CostEstimate(Decimal('0.50')))
         turn = Turn(fake.model(), 'Where?', tools=[tool])
-        events = await asyncio.wait_for(collect(
-            turn, lambda event: turn.decide(event.approval_id, True) if event.type == 'approval.required' else None), 5)
+        decisions = []
+
+        def on_event(event):
+            if event.type == 'approval.required':
+                with self.assertRaises(ValueError):  # A plain approval offers no scope.
+                    turn.decide(event.approval_id, True, 'session')
+                decisions.append(turn.decide(event.approval_id, True))
+
+        events = await asyncio.wait_for(collect(turn, on_event), 5)
         self.assertEqual(kinds(events)[1:4], ['step.start', 'approval.required', 'step.end'])
         approval = events[2]
-        self.assertEqual((approval.step_id, approval.tool), ('call_1', 'lookup_order'))
+        self.assertEqual((approval.step_id, approval.tool, approval.choices), ('call_1', 'lookup_order', None))
         self.assertIn('A-7', approval.arguments_summary)
         self.assertEqual(approval.cost_estimate, ev.CostEstimate(amount=0.5, currency='CNY'))
+        self.assertEqual(decisions, ['once'])
         self.assertEqual(ran, ['A-7'])
         self.assertEqual(events[3].status, 'completed')
 
@@ -449,7 +457,7 @@ class ApprovalTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ran, [])
         self.assertIn('用户拒绝了此操作。', outputs(fake.requests[1])[0]['output'])
         self.assertEqual(events[-1].status, 'completed')
-        self.assertFalse(turn.decide('apr_unknown', True))
+        self.assertIsNone(turn.decide('apr_unknown', True))
 
     async def test_once_policy_asks_only_the_first_time(self):
         async def lookup(context, args):
@@ -469,6 +477,136 @@ class ApprovalTests(unittest.IsolatedAsyncioTestCase):
         events = await collect(Turn(fake.model(), 'Where?', tools=[order_tool(lookup, approval='always')],
                                     limits=TurnLimits(approval_timeout=0.05)))
         self.assertEqual(of(events, 'step.end')[0].status, 'declined')
+
+    async def test_a_running_tool_can_ask_and_its_timeout_waits_for_the_answer(self):
+        async def lookup(context, args):
+            await asyncio.sleep(0.05)
+            await context.approve(f'Open the archive for {args.order_id}?')
+            await asyncio.sleep(0.05)
+            return 'archived'
+        fake = FakeDashScope(call('call_1', {'order_id': 'A-7'}), answer('It was archived.'))
+        turn = Turn(fake.model(), 'Where?', tools=[order_tool(lookup, timeout=0.3)])
+
+        def on_event(event):
+            if event.type == 'approval.required':  # The user takes longer than the tool's timeout.
+                asyncio.get_running_loop().call_later(0.5, turn.decide, event.approval_id, True)
+
+        events = await asyncio.wait_for(collect(turn, on_event), 5)
+        self.assertEqual(kinds(events)[1:4], ['step.start', 'approval.required', 'step.end'])
+        approval = events[2]
+        self.assertEqual((approval.step_id, approval.tool, approval.arguments_summary, approval.cost_estimate),
+                         ('call_1', 'lookup_order', 'Open the archive for A-7?', None))
+        self.assertEqual(events[3].status, 'completed')
+        self.assertEqual(events[-1].status, 'completed')
+
+    async def test_the_timeout_runs_on_after_the_answer(self):
+        async def lookup(context, args):
+            await context.approve('Go on?')
+            await asyncio.sleep(2)
+        fake = FakeDashScope(call('call_1', {'order_id': 'A-7'}), answer('It took too long.'))
+        turn = Turn(fake.model(), 'Where?', tools=[order_tool(lookup, timeout=0.2)])
+        events = await asyncio.wait_for(collect(
+            turn, lambda event: turn.decide(event.approval_id, True) if event.type == 'approval.required' else None), 5)
+        end = of(events, 'step.end')[0]
+        self.assertEqual(end.status, 'failed')
+        self.assertIn('0.2', end.summary)
+
+    async def test_declined_while_running_is_not_a_failure(self):
+        states = []
+        async def lookup(context, args):
+            states.append(context.turn_state)
+            context.turn_state[args.order_id] = True
+            await context.approve(f'Open {args.order_id}?')
+            return 'opened'
+        fake = FakeDashScope(call('call_1', {'order_id': 'A-7'}), call('call_2', {'order_id': 'A-8'}),
+                             call('call_3', {'order_id': 'A-9'}), answer('Not opened.'))
+        turn = Turn(fake.model(), 'Where?', tools=[order_tool(lookup)])
+        events = await asyncio.wait_for(collect(
+            turn, lambda event: turn.decide(event.approval_id, False) if event.type == 'approval.required' else None), 5)
+        self.assertEqual([(end.status, end.summary) for end in of(events, 'step.end')], [('declined', '已拒绝执行此步骤')] * 3)
+        self.assertIn('用户拒绝了此操作。', outputs(fake.requests[1])[0]['output'])
+        self.assertEqual(events[-1].status, 'completed')  # Three in a row, and the turn still ends normally.
+        self.assertTrue(states[0] is states[1] is states[2])  # One state for the whole turn.
+        self.assertEqual(states[0], {'A-7': True, 'A-8': True, 'A-9': True})
+
+    async def test_a_running_tool_can_offer_always_and_this_session(self):
+        saved = []
+
+        async def lookup(context, args):
+            def save():
+                saved.append(args.order_id)
+                if args.order_id == 'A-9':
+                    raise OSError('The disk is full.')
+                return args.order_id != 'A-8'
+
+            decision = await context.approve(f'Open {args.order_id}?', choices=('session', 'always', 'forever'), always=save)
+            context.session_state.setdefault('opened', []).append((args.order_id, decision))
+            return decision
+
+        session = {}
+        fake = FakeDashScope(*(call(f'call_{index}', {'order_id': f'A-{index}'}) for index in (7, 8, 9, 10)), answer('Opened.'))
+        turn = Turn(fake.model(), 'Open them', tools=[order_tool(lookup)], session_state=session)
+        scopes, decisions = ['always', 'always', 'always', None], []
+
+        def on_event(event):
+            if event.type == 'approval.required':
+                decisions.append(turn.decide(event.approval_id, True, scopes.pop(0)))
+
+        with self.assertLogs('agent.engine', 'ERROR') as logged:
+            events = await asyncio.wait_for(collect(turn, on_event), 5)
+        self.assertEqual([item.choices for item in of(events, 'approval.required')], [['always', 'session']] * 4)
+        # Saving A-8 returned False and saving A-9 raised: both count for this session. No scope means this session.
+        self.assertEqual(decisions, ['always', 'session', 'session', 'session'])
+        self.assertEqual(saved, ['A-7', 'A-8', 'A-9'])
+        self.assertIn('The disk is full.', logged.output[0])
+        self.assertEqual(session['opened'], list(zip(['A-7', 'A-8', 'A-9', 'A-10'], decisions)))
+        self.assertEqual([end.status for end in of(events, 'step.end')], ['completed'] * 4)
+        # The next turn of the conversation keeps the state.
+        seen = []
+
+        async def peek(context, args):
+            seen.append(context.session_state)
+
+        fake = FakeDashScope(call('call_1', {'order_id': 'A-7'}), answer('Seen.'))
+        await collect(Turn(fake.model(), 'Again', tools=[order_tool(peek)], session_state=session))
+        self.assertIs(seen[0], session)
+
+    async def test_an_answer_the_card_does_not_offer_is_refused(self):
+        async def lookup(context, args):
+            with self.assertRaises(ValueError):  # Without "session" there is nothing to fall back on.
+                await context.approve('Always?', choices=('always',))
+            return await context.approve('Go on?', choices=('session',))
+
+        fake = FakeDashScope(call('call_1', {'order_id': 'A-7'}), answer('Done.'))
+        turn = Turn(fake.model(), 'Where?', tools=[order_tool(lookup)])
+        decisions = []
+
+        def on_event(event):
+            if event.type == 'approval.required':
+                with self.assertRaises(ValueError):
+                    turn.decide(event.approval_id, True, 'always')
+                decisions.append(turn.decide(event.approval_id, True, 'session'))
+                decisions.append(turn.decide(event.approval_id, False))  # Already answered.
+
+        events = await asyncio.wait_for(collect(turn, on_event), 5)
+        self.assertEqual([(item.arguments_summary, item.choices) for item in of(events, 'approval.required')],
+                         [('Go on?', ['session'])])
+        self.assertEqual(decisions, ['session', None])
+        self.assertEqual(of(events, 'step.end')[0].status, 'completed')
+
+    async def test_tool_notes_join_the_instructions_once(self):
+        async def lookup(context, args):
+            return 'shipped'
+        def note(lang):
+            return 'Orders are private.' if lang == 'en-US' else '订单是私密的。'
+        tools = [order_tool(lookup, instructions=note),
+                 ToolSpec('cancel_order', {'en-US': 'Cancelling'}, parameters=OrderArgs, handler=lookup, instructions=note),
+                 ToolSpec('quiet', {'en-US': 'Quiet'}, parameters=OrderArgs, handler=lookup, instructions=lambda lang: None)]
+        fake = FakeDashScope(answer('OK.'), answer('OK.'))
+        await collect(Turn(fake.model(), 'Hi', tools=tools, instructions='Be brief.', lang='en-US'))
+        self.assertEqual(fake.requests[0]['body']['instructions'], 'Be brief.\n\nOrders are private.')
+        await collect(Turn(fake.model(), 'Hi', tools=tools))
+        self.assertEqual(fake.requests[1]['body']['instructions'], '订单是私密的。')
 
 
 class ProtocolTests(unittest.TestCase):
@@ -493,6 +631,11 @@ class ProtocolTests(unittest.TestCase):
             self.assertTrue(frame.endswith('\n\n'))
             self.assertEqual(EVENT_ADAPTER.validate_json(data_line.removeprefix('data: ')), event)
         self.assertIn('遐蝶', encode_sse(samples[2]))
+        folder = ev.ApprovalRequired(approval_id='apr_2', step_id='s2', tool='read_file', arguments_summary='读取 D:\\资料',
+                                     choices=['always', 'session'])
+        self.assertEqual(EVENT_ADAPTER.validate_json(encode_sse(folder).split('\n')[1].removeprefix('data: ')), folder)
+        with self.assertRaises(ValueError):
+            ev.ApprovalRequired(approval_id='apr_3', step_id='s3', tool='read_file', arguments_summary='', choices=['forever'])
         self.assertEqual(set(event_schema()['discriminator']['mapping']), set(EVENT_TYPES))
 
     def test_unknown_fields_are_rejected(self):

@@ -176,15 +176,25 @@ export function useConversation({ storageKey, agent = false, settings, storage, 
     if (agent && isBusy.value) return text.trim() ? steer(text.trim()) : undefined
     return generate(text)
   }
-  async function decide(approvalId, approved) {
+  // `scope` is one of the approval's `choices`. Returns the backend's decision ('once', 'session',
+  // 'always' or 'declined'), or nothing when the answer did not get through.
+  async function decide(approvalId, approved, scope) {
     const reply = streamingMsg.value
     const approval = reply?.approvals?.find(item => item.id === approvalId)
     if (!reply?.turnId || approval?.state !== 'pending') return
     approval.state = 'sending'
     approval.error = ''
     try {
-      await checkedResponse(await post(`/api/v1/agent/${reply.turnId}/approvals/${approvalId}`, { approved }))
+      const response = await checkedResponse(await post(`/api/v1/agent/${reply.turnId}/approvals/${approvalId}`,
+        { approved, ...(approved && scope ? { scope } : {}) }))
+      const decision = (await response.json().catch(() => ({}))).decision ?? (approved ? scope || 'once' : 'declined')
       if (approval.state === 'sending') approval.state = approved ? 'approved' : 'declined'
+      if (scope === 'always' && decision === 'session') {
+        notice.value = settings?.()?.language === 'en-US'
+          ? 'The folder could not be added to the list in Settings; it can still be read in this conversation.'
+          : '未能把文件夹加入设置中的列表；在本次会话中仍可读取。'
+      }
+      return decision
     } catch (error) {
       if (approval.state === 'sending') { approval.state = 'pending'; approval.error = error.message }
     }

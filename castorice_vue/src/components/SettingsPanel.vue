@@ -59,7 +59,7 @@ import { application } from '../composables/useApplicationSettings.js'
 
 const AGENT_CHOICES = [['auto', '🔮', 'toolAuto'], ['search', '🌐', 'toolSearch'], ['web_extract', '📄', 'toolWebExtract'], ['code', '💻', 'toolCode'],
   ['chart', '📊', 'toolChart'], ['search_image', '🖼️', 'toolSearchImage'], ['image_search', '🔎', 'toolImageSearch'], ['documents', '▧', 'toolDocuments'],
-  ['image_gen', '🎨', 'toolImageGen'], ['video_gen', '🎬', 'toolVideoGen']]
+  ['files', '📁', 'toolFiles'], ['image_gen', '🎨', 'toolImageGen'], ['video_gen', '🎬', 'toolVideoGen']]
 const localAgent = computed(() => isLocalAgent(application.config))
 
 const props = defineProps({
@@ -160,9 +160,10 @@ const i18n = {
     toolSearchImage: '文搜图',
     toolImageSearch: '图搜图',
     toolDocuments: '文档检索',
+    toolFiles: '本机文件',
     toolImageGen: '生成图片',
     toolVideoGen: '生成视频',
-    descAuto: '根据你的输入自动选择搜索、网页读取、代码、搜图、文档检索、图片文字识别或生成工具',
+    descAuto: '根据你的输入自动选择搜索、网页读取、代码、搜图、文档检索、本机文件、图片文字识别或生成工具',
     descSearch: '搜索互联网实时信息',
     descWebExtract: '深度抓取网页内容',
     descCode: '执行代码、计算、绘图',
@@ -217,6 +218,7 @@ const i18n = {
     toolSearchImage: 'Text-to-Image Search',
     toolImageSearch: 'Image-to-Image Search',
     toolDocuments: 'Document Search',
+    toolFiles: 'My Files',
     toolImageGen: 'Generate Images',
     toolVideoGen: 'Generate a Video',
     descAuto: 'Auto-select the best tools based on your input',

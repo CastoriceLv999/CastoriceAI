@@ -155,6 +155,44 @@ test('agent approvals, steering and stopping use the turn endpoints', async () =
   } finally { scope.stop() }
 })
 
+test('folder approvals send the chosen scope and say when "always" could not be saved', async () => {
+  const calls = []
+  let finish
+  // The backend's decision for each approval: it could not save the second folder in the settings.
+  const decisions = { apr_1: 'always', apr_2: 'session', apr_3: 'declined' }
+  const { scope, conversation: c } = setup({ agent: true, fetchImpl: async (url, init) => {
+    calls.push({ url, body: init.body ? JSON.parse(init.body) : null })
+    if (url !== '/api/v1/agent') return Response.json({ ok: true, decision: decisions[url.split('/').at(-1)] })
+    const encoder = new TextEncoder()
+    return new Response(new ReadableStream({ start(controller) {
+      const send = (...events) => controller.enqueue(encoder.encode(sse(events)))
+      const ask = (index, tool) => [{ type: 'step.start', step_id: `call_${index}`, tool, label: '…' },
+        { type: 'approval.required', approval_id: `apr_${index}`, step_id: `call_${index}`, tool, arguments_summary: `D:\\${index}`, choices: ['always', 'session'] }]
+      send({ type: 'message.start', message_id: 'msg_1', protocol: 1, conversation_id: 'conv_1' },
+        ...ask(1, 'list_folder'), ...ask(2, 'read_file'), ...ask(3, 'read_file'))
+      finish = () => {
+        send({ type: 'text.delta', text: 'Done.' }, { type: 'message.end', message_id: 'msg_1', status: 'completed' })
+        controller.close()
+      }
+    } }), { headers: { 'Content-Type': 'text/event-stream' } })
+  } })
+  try {
+    const pending = c.send('summarize my reports')
+    await waitFor(() => c.streamingMsg.value?.approvals.length === 3)
+    assert.deepEqual(c.streamingMsg.value.approvals.map(item => item.choices), Array(3).fill(['always', 'session']))
+    assert.equal(await c.decide('apr_1', true, 'always'), 'always')
+    assert.deepEqual(calls.at(-1), { url: '/api/v1/agent/msg_1/approvals/apr_1', body: { approved: true, scope: 'always' } })
+    assert.equal(c.notice.value, '')
+    assert.equal(await c.decide('apr_2', true, 'always'), 'session')
+    assert.equal(c.notice.value, '未能把文件夹加入设置中的列表；在本次会话中仍可读取。')
+    assert.equal(await c.decide('apr_3', false, 'session'), 'declined')
+    assert.deepEqual(calls.at(-1), { url: '/api/v1/agent/msg_1/approvals/apr_3', body: { approved: false } })
+    assert.deepEqual(c.streamingMsg.value.approvals.map(item => item.state), ['approved', 'approved', 'declined'])
+    finish()
+    await pending
+  } finally { scope.stop() }
+})
+
 test('storage failure is visible and does not prevent a successful response', async () => {
   const { scope, conversation: c } = setup({ storage: { getItem: () => null, setItem() { throw Error('quota') } } })
   try {

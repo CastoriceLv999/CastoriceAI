@@ -63,6 +63,9 @@ async function start() {
     if (action === 'logs') { shell.showItemInFolder(path.join(data, 'backend.log')); return true; }
     if (action === 'restart') { app.relaunch(); app.quit(); return true; }
     if (action === 'reset-window') { win.setBounds({ width: 1280, height: 900 }); win.center(); return true; }
+    // A folder for the Agent's read-only file tools; the settings page adds it to the list to save.
+    if (action === 'pick-folder') return dialog.showOpenDialog(win, { title: '选择 Agent 可读取的文件夹', properties: ['openDirectory'] })
+      .then(result => (result.canceled ? null : result.filePaths[0] ?? null));
     throw new Error('不支持的桌面操作');
   });
   win.on('close', () => { try { fs.writeFileSync(windowStatePath, JSON.stringify({ bounds: win.getNormalBounds() })); } catch {} });

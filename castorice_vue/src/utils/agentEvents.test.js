@@ -37,10 +37,16 @@ test('unanswered approvals expire with their step and errors are kept', () => {
     { type: 'approval.required', approval_id: 'apr_1', step_id: 'call_1', tool: 'generate_image', arguments_summary: '{"n":1}', cost_estimate: { amount: 0.25, currency: 'CNY' } })
   assert.equal(reply.approvals[0].state, 'pending')
   assert.deepEqual(reply.approvals[0].cost, { amount: 0.25, currency: 'CNY' })
+  assert.equal(reply.approvals[0].choices, null)  // A plain "approve" button.
+  apply(reply, { type: 'step.start', step_id: 'call_2', tool: 'read_file', label: '正在读取文件' },
+    { type: 'approval.required', approval_id: 'apr_2', step_id: 'call_2', tool: 'read_file', arguments_summary: '读取未授权位置的文件（只读）：\nD:\\a.txt', choices: ['always', 'session'] })
+  assert.deepEqual(reply.approvals[1].choices, ['always', 'session'])
+  assert.equal(reply.approvals[1].summary, '读取未授权位置的文件（只读）：\nD:\\a.txt')
   apply(reply, { type: 'step.end', step_id: 'call_1', status: 'declined', summary: '已拒绝执行此步骤', citations: [], artifacts: [] },
     { type: 'error', code: 'budget_exceeded', message: '本轮费用已达到上限（10.00 CNY）。', retryable: false },
     { type: 'message.end', message_id: 'msg_1', status: 'incomplete' })
   assert.equal(reply.approvals[0].state, 'expired')
+  assert.equal(reply.approvals[1].state, 'expired')  // The turn ended before an answer.
   assert.equal(reply.steps[0].status, 'declined')
   assert.equal(reply.agentError.code, 'budget_exceeded')
   assert.equal(reply.status, 'incomplete')
@@ -91,6 +97,14 @@ test('a local Agent model cannot use the tools that run on DashScope', () => {
     assert.equal(choiceAvailable(choice, true), false, choice)
     assert.equal(choiceAvailable(choice, false), true, choice)
   }
+})
+
+test('the file tools work with a local or a DashScope Agent model, with or without granted folders', () => {
+  assert.deepEqual(toolsFor('files'), ['list_folder', 'read_file'])
+  assert.equal(toolTitle('read_file'), '文件读取')
+  assert.equal(toolTitle('list_folder', 'en-US'), 'Folder listing')
+  assert.equal(choiceAvailable('files', true), true)
+  assert.equal(choiceAvailable('files'), true)
 })
 
 test('video steps without a result are checked until the backend reports one', () => {

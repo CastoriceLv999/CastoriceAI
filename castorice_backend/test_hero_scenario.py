@@ -191,9 +191,10 @@ class HeroScenarioTests(unittest.TestCase):
                 events.append(event)
                 if event.type == 'approval.required':
                     self.assertIsNotNone(approve, f'Unexpected approval for {event.tool}')
+                    approved = approve(event)
                     decided = client.post(f'/api/v1/agent/{events[0].message_id}/approvals/{event.approval_id}',
-                                          json={'approved': approve(event)})
-                    self.assertEqual(decided.json(), {'ok': True})
+                                          json={'approved': approved})
+                    self.assertEqual(decided.json(), {'ok': True, 'decision': 'once' if approved else 'declined'})
                 if stop is not None and stop(event):
                     break
         return events

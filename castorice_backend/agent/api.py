@@ -4,7 +4,8 @@ POST   /api/v1/agent                                 start a turn; the response 
 POST   /api/v1/agent/{message_id}/cancel             stop the turn
 POST   /api/v1/agent/{message_id}/steer              add a message before the next model request;
                                                      {"queued": false} means send it as a new message
-POST   /api/v1/agent/{message_id}/approvals/{id}     approve or decline a step
+POST   /api/v1/agent/{message_id}/approvals/{id}     approve or decline a step: {"approved", "scope"};
+                                                     the answer names the decision
 GET    /api/v1/agent/{message_id}/tasks              the turn's background tasks (video), also after
                                                      the turn ended; `done` once its step shows the result
 GET    /api/v1/agent/protocol                        event types, JSON schema and the tool list
@@ -14,7 +15,8 @@ GET    /api/v1/conversations/{conversation_id}       one conversation with its s
 DELETE /api/v1/conversations/{conversation_id}
 
 The `message_id` and `conversation_id` come from the turn's `message.start` event. Turns are
-stored in SQLite (storage/) as they stream. A video that is still rendering when its turn ends is
+stored in SQLite (storage/) as they stream. Approvals given "for this session" last for the
+conversation while the backend runs; they are not stored. A video that is still rendering when its turn ends is
 followed by `VideoTasks` (agent/local_tools.py), which this router starts and stops with the app.
 
 The Agent model is a DashScope model or a model on the local Ollama server, as the settings choose.
@@ -30,6 +32,7 @@ import uuid
 from collections import OrderedDict
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
 from datetime import datetime
 from decimal import Decimal
 from typing import Any, Literal
@@ -64,7 +67,8 @@ class TurnRequest(BaseModel):
     thinking: bool = True
     lang: Literal['zh-CN', 'en-US'] = 'zh-CN'
     conversation_id: str | None = Field(default=None, max_length=100)
-    """From the first turn's `message.start`. 'once' approvals carry over within a conversation."""
+    """From the first turn's `message.start`. Tools approved under the 'once' policy and permissions
+    given "for this session" carry over within a conversation."""
 
 
 class SteerRequest(BaseModel):
@@ -73,6 +77,18 @@ class SteerRequest(BaseModel):
 
 class ApprovalDecision(BaseModel):
     approved: bool
+    scope: Literal['always', 'session'] | None = None
+    """One of the event's `choices`, for a request that offers them."""
+
+
+@dataclass
+class _Conversation:
+    """What carries over between the turns of a conversation while the backend runs."""
+
+    approved_tools: set[str] = field(default_factory=set)
+    """Tools approved under the 'once' policy."""
+    session_state: dict[str, Any] = field(default_factory=dict)
+    """`ToolContext.session_state`, such as the folders allowed for this session."""
 
 
 def agent_router(
@@ -113,7 +129,7 @@ def agent_router(
 
     router = APIRouter(prefix='/api/v1/agent', lifespan=lifespan)
     turns: dict[str, Any] = {}
-    approved_tools: OrderedDict[str, set[str]] = OrderedDict()
+    conversations: OrderedDict[str, _Conversation] = OrderedDict()
 
     def active(message_id: str) -> Any:
         turn = turns.get(message_id)
@@ -121,13 +137,13 @@ def agent_router(
             raise HTTPException(404, '这条回复已结束或不存在')
         return turn
 
-    def conversation_approvals(conversation_id: str) -> set[str]:
-        if conversation_id in approved_tools:
-            approved_tools.move_to_end(conversation_id)
-        approved = approved_tools.setdefault(conversation_id, set())
-        while len(approved_tools) > MAX_CONVERSATIONS:
-            approved_tools.popitem(last=False)
-        return approved
+    def conversation(conversation_id: str) -> _Conversation:
+        if conversation_id in conversations:
+            conversations.move_to_end(conversation_id)
+        state = conversations.setdefault(conversation_id, _Conversation())
+        while len(conversations) > MAX_CONVERSATIONS:
+            conversations.popitem(last=False)
+        return state
 
     def limits(engine: Any) -> Any:
         caps = budget() if budget else {}
@@ -159,10 +175,12 @@ def agent_router(
             raise HTTPException(400, '未配置 API Key，请在设置中填写')
         model = (model_factory or engine.build_model)(route)
         conversation_id = req.conversation_id or f'conv_{uuid.uuid4().hex}'
+        carried = conversation(conversation_id)
         turn = engine.Turn(model, prompt, images=images, attachments=attachments, history=history, tools=tools,
                            instructions=_dated(instructions), thinking=thinking, lang=req.lang, limits=limits(engine),
                            price=LOCAL_PRICE if local else price_for(route.get('model')),
-                           approved_tools=conversation_approvals(conversation_id), conversation_id=conversation_id)
+                           approved_tools=carried.approved_tools, session_state=carried.session_state,
+                           conversation_id=conversation_id)
         record = _safely(lambda: log.start_turn(conversation_id=conversation_id, message_id=turn.message_id, prompt=prompt,
                                                 files=[item.file_id for item in attachments], model=route.get('model'))) if log else None
 
@@ -199,12 +217,18 @@ def agent_router(
         return {'queued': active(message_id).steer(req.text)}
 
     @router.post('/{message_id}/approvals/{approval_id}')
-    async def decide_approval(message_id: str, approval_id: str, req: ApprovalDecision) -> dict[str, bool]:
-        if not active(message_id).decide(approval_id, req.approved):
+    async def decide_approval(message_id: str, approval_id: str, req: ApprovalDecision) -> dict[str, Any]:
+        """The answer's `decision` is 'declined', 'once', 'session' or 'always'. "Always" is saved
+        before the answer; if saving fails, the decision is 'session'."""
+        try:
+            decision = active(message_id).decide(approval_id, req.approved, req.scope)
+        except ValueError as exc:
+            raise HTTPException(400, '这项审批不提供所选的允许方式') from exc
+        if decision is None:
             raise HTTPException(404, '没有等待处理的审批')
         if log is not None:
             _safely(lambda: log.approval_decided(message_id, approval_id, req.approved))
-        return {'ok': True}
+        return {'ok': True, 'decision': decision}
 
     @router.get('/{message_id}/tasks')
     async def turn_tasks(message_id: str) -> dict[str, Any]:
