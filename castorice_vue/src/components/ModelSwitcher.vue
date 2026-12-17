@@ -27,7 +27,7 @@ import { application, connectionAllowed, pickModel, refreshModels, routeFor, sav
 const props = defineProps({ module: { type: String, default: 'chat' }, disabled: Boolean })
 defineEmits(['settings'])
 const route = computed(() => routeFor(props.module))
-const labels = { chat: '聊天', vision: '图片理解', document: '文档回答', embedding: '文档检索', agent: 'Agent', image: '生图', video: '视频', search_image: '文字搜图', image_search: '以图搜图' }
+const labels = { chat: '聊天', vision: '图片理解', document: '文档回答', embedding: '文档检索', agent: 'Agent', image: '生图', video: '视频' }
 const label = computed(() => labels[props.module])
 const connections = computed(() => (application.config?.connections || []).filter(c => connectionAllowed(props.module, c)))
 const connection = ref(''), model = ref(''), error = ref(''), notice = ref(''), saving = ref(false)

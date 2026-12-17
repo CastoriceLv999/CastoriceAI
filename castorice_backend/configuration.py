@@ -12,11 +12,11 @@ from urllib.parse import urlsplit
 
 from fastapi import HTTPException
 
-MODULES = ('chat', 'vision', 'document', 'embedding', 'agent', 'web_search', 'search_image', 'image_search', 'image', 'video')
-DEFAULT_MODELS = dict(zip(MODULES, ('qwen3.8-max', 'qwen3.8-max', 'qwen3.8-max', 'text-embedding-v3', 'qwen3.8-max', 'qwen4-35b-a3b', 'qwen3.8-max', 'qwen3.8-max', 'qwen-image-3.0', 'wan3.0-video-prime')))
+MODULES = ('chat', 'vision', 'document', 'embedding', 'agent', 'web_search', 'image', 'video')
+DEFAULT_MODELS = dict(zip(MODULES, ('qwen4-35b-a3b', 'qwen4-35b-a3b', 'qwen4-35b-a3b', 'text-embedding-v3', 'qwen4-35b-a3b', 'qwen4-35b-a3b', 'qwen-image-3.0', 'wan3.0-video-prime')))
 # Modules served only by DashScope's own tools or generation APIs. The agent may also use a model on
 # the local Ollama server; its web searches then go to the 'web_search' model (agent/web_search.py).
-DASHSCOPE_ONLY = ('web_search', 'search_image', 'image_search', 'image', 'video')
+DASHSCOPE_ONLY = ('web_search', 'image', 'video')
 AGENT_PROVIDERS = ('dashscope', 'ollama')
 # Agent cost caps in CNY (agent/pricing.py); 0 means no cap.
 DEFAULT_BUDGET = {'turn_cost_cap': 10.0, 'daily_cost_cap': 50.0}
@@ -107,8 +107,10 @@ class Configuration:
                 loaded = json.loads(self.path.read_text(encoding='utf-8'))
                 defaults = self.value['modules']
                 self.value.update({key: loaded[key] for key in ('revision', 'connections', 'modules') if key in loaded})
-                # Settings saved before a module existed get its default route.
-                self.value['modules'] = {**defaults, **self.value['modules']}
+                # Settings saved before a module existed get its default route. Routes of modules that no
+                # longer exist (the unused image search modules, removed 2026-12-17) are dropped.
+                modules = {**defaults, **self.value['modules']}
+                self.value['modules'] = {name: modules[name] for name in MODULES}
                 self.value['appearance'].update(loaded.get('appearance', {}))
                 self.value['budget'].update({key: value for key, value in loaded.get('budget', {}).items() if key in DEFAULT_BUDGET})
                 folders = loaded.get('folders')

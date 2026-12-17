@@ -124,7 +124,7 @@ def _lookup(table: Mapping[str, Any], model: str | None) -> Any:
 
 
 def price_for(model: str | None) -> ModelPrice | None:
-    """A model's prices; dated snapshots such as 'qwen3.8-max-2026-11-01' use the base model's."""
+    """A model's prices; dated snapshots such as 'qwen4-35b-a3b-2026-11-01' use the base model's."""
     return _lookup(MODEL_PRICES, model)
 
 

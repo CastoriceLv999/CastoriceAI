@@ -9,7 +9,7 @@ test('which connections each module can use', () => {
   assert.deepEqual(allowed('agent'), [true, true, false])
   assert.deepEqual(allowed('chat'), [true, true, true])
   assert.deepEqual(allowed('embedding'), [true, true, true])
-  for (const module of ['web_search', 'search_image', 'image_search', 'image', 'video']) assert.deepEqual(allowed(module), [true, false, false], module)
+  for (const module of ['web_search', 'image', 'video']) assert.deepEqual(allowed(module), [true, false, false], module)
   assert.equal(connectionAllowed('agent', undefined), false)
 })
 
@@ -20,14 +20,14 @@ test('a new connection gets a model that suits the module', () => {
   assert.deepEqual(suitableModels('agent', local).map(model => model.id), ['qwen3.5:4b'])
   assert.deepEqual(suitableModels('vision', local).map(model => model.id), ['qwen3.5:4b'])
   assert.deepEqual(suitableModels('embedding', local).map(model => model.id), ['qwen3-embedding:0.6b'])
-  assert.equal(pickModel('agent', local, 'qwen3.8-max', 'qwen3.8-max'), 'qwen3.5:4b')
-  assert.equal(pickModel('agent', local, 'qwen3.5:4b', 'qwen3.8-max'), 'qwen3.5:4b')
-  assert.equal(pickModel('agent', local.slice(0, 1), 'qwen3.8-max', 'qwen3.8-max'), '')
+  assert.equal(pickModel('agent', local, 'qwen4-35b-a3b', 'qwen4-35b-a3b'), 'qwen3.5:4b')
+  assert.equal(pickModel('agent', local, 'qwen3.5:4b', 'qwen4-35b-a3b'), 'qwen3.5:4b')
+  assert.equal(pickModel('agent', local.slice(0, 1), 'qwen4-35b-a3b', 'qwen4-35b-a3b'), '')
   // Cloud lists say nothing about capabilities: keep a listed model, else take the module's default.
-  const cloud = [{ id: 'qwen-plus' }, { id: 'qwen3.8-max' }]
-  assert.equal(pickModel('agent', cloud, 'qwen3.5:4b', 'qwen3.8-max'), 'qwen3.8-max')
-  assert.equal(pickModel('agent', cloud, 'qwen-plus', 'qwen3.8-max'), 'qwen-plus')
-  assert.equal(pickModel('chat', [{ id: 'deepseek-chat' }], 'qwen3.5:4b', 'qwen3.8-max'), 'deepseek-chat')
+  const cloud = [{ id: 'qwen-plus' }, { id: 'qwen4-35b-a3b' }]
+  assert.equal(pickModel('agent', cloud, 'qwen3.5:4b', 'qwen4-35b-a3b'), 'qwen4-35b-a3b')
+  assert.equal(pickModel('agent', cloud, 'qwen-plus', 'qwen4-35b-a3b'), 'qwen-plus')
+  assert.equal(pickModel('chat', [{ id: 'deepseek-chat' }], 'qwen3.5:4b', 'qwen4-35b-a3b'), 'deepseek-chat')
 })
 
 test('an Ollama list without capabilities asks for each model', async () => {

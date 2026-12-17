@@ -344,9 +344,9 @@ class CostCapTests(unittest.IsolatedAsyncioTestCase):
 
 class PriceTests(unittest.TestCase):
     def test_listed_models_snapshots_and_unknown_models(self):
-        self.assertEqual((price_for('qwen3.8-max').input, price_for('qwen3.8-max').output), (Decimal('12'), Decimal('36')))
+        self.assertEqual((price_for('qwen4-35b-a3b').input, price_for('qwen4-35b-a3b').output), (Decimal('0.4'), Decimal('2.4')))
         self.assertEqual(price_for('Qwen4-35B-A3B'), price_for('qwen4-35b-a3b'))
-        self.assertEqual(price_for('qwen3.8-max-2026-11-01'), price_for('qwen3.8-max'))
+        self.assertEqual(price_for('qwen4-35b-a3b-2026-11-01'), price_for('qwen4-35b-a3b'))
         self.assertIsNone(price_for('my-local-model'))
         self.assertEqual(price_for('qwen4-max').tool_request['web_search'], Decimal('0.004'))
 
@@ -367,9 +367,9 @@ class PriceTests(unittest.TestCase):
         self.assertIsNone(video_estimate('another-video-model', '720P', 5))
 
     def test_costs_outside_agent_turns(self):
-        # qwen3.8-max: 12 CNY per million input tokens, 36 per million output tokens.
-        self.assertEqual(chat_cost('qwen3.8-max', 1000, 500), Decimal('0.03'))
-        self.assertEqual(chat_cost('qwen3.8-max', 1000, 500, searches=1), Decimal('0.033'))
+        # qwen4-35b-a3b: 0.4 CNY per million input tokens, 2.4 per million output tokens.
+        self.assertEqual(chat_cost('qwen4-35b-a3b', 1000, 500), Decimal('0.0016'))
+        self.assertEqual(chat_cost('qwen4-35b-a3b', 1000, 500, searches=1), Decimal('0.0046'))
         self.assertEqual(chat_cost('my-local-model', 1000, 500), None)
         self.assertEqual(chat_cost('my-local-model', 1000, 500, searches=2, strategy='max'), Decimal('0.008'))
         self.assertEqual((search_cost(1), search_cost(1, 'max'), search_cost(1, 'new-strategy')),

@@ -90,7 +90,7 @@ const props = defineProps({ disabled: Boolean })
 const emit = defineEmits(['close'])
 const draft = ref(null), dialog = ref(null), busy = ref(false), error = ref(''), notice = ref(''), tab = ref('connections'), showKey = ref({}), diagnostics = ref('')
 const tabs = [['connections','连接与 API'],['models','模型与功能'],['identity','角色与头像'],['appearance','背景与外观'],['parameters','功能参数'],['data','数据与隐私'],['about','关于与诊断']]
-const modules = [['chat','普通聊天','本地与云端可切换。'],['vision','图片理解','需要视觉模型；OCR 模式跟随普通聊天。'],['document','文档回答','阅读检索片段并回答，不等同于嵌入模型。'],['embedding','文档检索','使用专用嵌入模型；索引与查询始终使用同一配置。'],['agent','Agent','Agent 的对话模型，负责选择并调用工具。可用百炼模型，或支持工具调用的本机 Ollama 模型；本机模型不能用代码运行和搜图，联网搜索、网页读取、生图、生视频仍走百炼。'],['web_search','联网搜索','Agent 的联网搜索和网页读取都交给这个百炼模型执行，按次计费（搜索费加模型用量）。找到的内容和来源留在对话中，供后续步骤和回答中的引用使用。'],['search_image','文字搜图','暂未使用：Agent 的搜图由 Agent 的百炼模型直接完成。'],['image_search','以图搜图','暂未使用：Agent 的以图搜图由 Agent 的百炼模型直接完成。'],['image','图片生成','当前仅适配百炼原生图片接口，参数需与模型兼容。'],['video','视频生成','当前仅适配百炼视频接口；不会通过连接测试生成视频。']]
+const modules = [['chat','普通聊天','本地与云端可切换。'],['vision','图片理解','需要视觉模型；OCR 模式跟随普通聊天。'],['document','文档回答','阅读检索片段并回答，不等同于嵌入模型。'],['embedding','文档检索','使用专用嵌入模型；索引与查询始终使用同一配置。'],['agent','Agent','Agent 的对话模型，负责选择并调用工具。可用百炼模型，或支持工具调用的本机 Ollama 模型；本机模型不能用代码运行和搜图，联网搜索、网页读取、生图、生视频仍走百炼。'],['web_search','联网搜索','Agent 的联网搜索和网页读取都交给这个百炼模型执行，按次计费（搜索费加模型用量）。找到的内容和来源留在对话中，供后续步骤和回答中的引用使用。'],['image','图片生成','当前仅适配百炼原生图片接口，参数需与模型兼容。'],['video','视频生成','当前仅适配百炼视频接口；不会通过连接测试生成视频。']]
 const clone = value => JSON.parse(JSON.stringify(value))
 const desktop = window.castoriceDesktop
 const newFolder = ref(''), folderFilter = ref('')

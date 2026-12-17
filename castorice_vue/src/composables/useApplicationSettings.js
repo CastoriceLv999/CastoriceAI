@@ -40,7 +40,7 @@ export async function refreshModels(connection) {
 }
 // Modules that only DashScope's own tools or generation services can serve. The Agent may also use a
 // model on the local Ollama server. The backend checks the same rule when saving (configuration.py).
-const DASHSCOPE_ONLY = ['web_search', 'search_image', 'image_search', 'image', 'video']
+const DASHSCOPE_ONLY = ['web_search', 'image', 'video']
 export function connectionAllowed(module, connection) {
   if (module === 'agent') return ['dashscope', 'ollama'].includes(connection?.provider)
   return !DASHSCOPE_ONLY.includes(module) || connection?.provider === 'dashscope'

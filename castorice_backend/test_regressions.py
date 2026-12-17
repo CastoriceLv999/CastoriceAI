@@ -136,7 +136,7 @@ def embeddings(model, input, api_key):
 class DailyCosts(unittest.TestCase):
     """Chat-page messages, embeddings and Studio images and videos count toward the daily cap, and stop there."""
 
-    CHAT = {'messages': [{'role': 'user', 'content': 'hi'}], 'connection': 'bailian', 'model': 'qwen3.8-max'}
+    CHAT = {'messages': [{'role': 'user', 'content': 'hi'}], 'connection': 'bailian', 'model': 'qwen4-35b-a3b'}
 
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
@@ -159,7 +159,7 @@ class DailyCosts(unittest.TestCase):
         return [(row['kind'], round(row['amount'], 6), row['reference']) for row in self.log.database.query('SELECT * FROM costs ORDER BY id')]
 
     def test_chat_messages_record_their_tokens_and_searches(self):
-        # qwen3.8-max: 1,000 input tokens 0.012 CNY, 500 output tokens 0.018 CNY, one search 0.003 CNY.
+        # qwen4-35b-a3b: 1,000 input tokens 0.0004 CNY, 500 output tokens 0.0012 CNY, one search 0.003 CNY.
         answer = chat_answer(input_tokens=1000, output_tokens=500, plugins={'search': {'count': 1, 'strategy': 'turbo'}})
         with patch.object(main.MultiModalConversation, 'call', return_value=answer):
             self.assertEqual(self.client.post('/api/chat', json={**self.CHAT, 'enable_search': True}).status_code, 200)
@@ -168,8 +168,8 @@ class DailyCosts(unittest.TestCase):
             response = self.client.post('/api/chat/stream', json=self.CHAT)
             self.assertIn('[DONE]', response.text)
         # The stream counts once, with its last chunk's usage, which covers the whole answer.
-        self.assertEqual(self.costs(), [('chat', 0.033, None), ('chat', 0.03, None)])
-        self.assertEqual(self.log.spent_since(0), Decimal('0.063'))
+        self.assertEqual(self.costs(), [('chat', 0.0046, None), ('chat', 0.0016, None)])
+        self.assertEqual(self.log.spent_since(0), Decimal('0.0062'))
 
     def test_paid_requests_stop_at_the_daily_cap(self):
         self.log.record_cost('chat', Decimal(50))

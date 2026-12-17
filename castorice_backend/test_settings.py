@@ -188,6 +188,17 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual(response.json()['models'],[{'id':'qwen3.5:4b','capabilities':['completion','tools']},{'id':'older:1b'}])
         self.assertEqual(paths,['/api/tags'])
 
+    def test_routes_of_removed_modules_are_dropped(self):
+        # Settings saved while the unused image search modules existed still load and save.
+        stored = json.loads(json.dumps(self.config.public()))
+        stored['modules'].update({'search_image': {'connection': 'bailian', 'model': 'qwen3.8-max'},
+                                  'image_search': {'connection': 'bailian', 'model': 'qwen3.8-max'}})
+        self.config.path.write_text(json.dumps(stored, ensure_ascii=False), encoding='utf-8')
+        reloaded = Configuration(self.root)
+        self.assertEqual(list(reloaded.public()['modules']), ['chat', 'vision', 'document', 'embedding', 'agent', 'web_search', 'image', 'video'])
+        self.assertEqual(reloaded.save(stored)['revision'], 1)
+        self.assertNotIn('search_image', reloaded.path.read_text(encoding='utf-8'))
+
     def test_settings_name_each_modules_default_model(self):
         defaults=self.client.get('/api/settings').json()['default_models']
         self.assertEqual(defaults,{name:route['model'] for name,route in self.config.value['modules'].items()})

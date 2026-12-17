@@ -97,8 +97,8 @@ are grouped under Advanced, with a reset action scoped to the current mode.
 
 | Environment override | Default model |
 | --- | --- |
-| CHAT_MODEL | qwen3.8-max |
-| AGENT_MODEL | qwen3.8-max |
+| CHAT_MODEL | qwen4-35b-a3b |
+| AGENT_MODEL | qwen4-35b-a3b |
 | IMAGE_MODEL | qwen-image-3.0 |
 | VIDEO_MODEL | wan3.0-video-prime |
 

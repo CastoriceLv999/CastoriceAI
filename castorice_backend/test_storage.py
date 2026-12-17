@@ -47,7 +47,7 @@ class CostRecordTests(unittest.TestCase):
         record = self.log.start_turn(conversation_id='conv_1', message_id='msg_1', prompt='Hi')
         record.record(ev.Usage(cost=1.5, currency='CNY'))
         record.record(ev.MessageEnd(message_id='msg_1', status='completed'))
-        self.log.record_cost('chat', Decimal('0.033'), model='qwen3.8-max')
+        self.log.record_cost('chat', Decimal('0.033'), model='qwen4-35b-a3b')
         self.log.record_cost('embedding', Decimal('0.001'), model='text-embedding-v3')
         self.log.record_cost('video', Decimal('21.6'), model='wan3.0-video-prime', reference='task-1')
         self.log.record_cost('chat', Decimal('1'), currency='USD')

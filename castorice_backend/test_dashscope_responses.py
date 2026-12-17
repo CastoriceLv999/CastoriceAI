@@ -79,7 +79,7 @@ class FakeDashScope:
             return httpx.Response(status, headers={'content-type': 'text/event-stream'}, content=payload.encode())
         return httpx.Response(status, json=payload)
 
-    def model(self, name='qwen3.8-max', **kwargs):
+    def model(self, name='qwen4-35b-a3b', **kwargs):
         client = httpx.AsyncClient(transport=httpx.MockTransport(self))
         return DashScopeResponsesModel(name, api_key='offline-test-key', http_client=client, **kwargs)
 
@@ -107,7 +107,7 @@ class StreamingTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(request['url'].endswith('/compatible-mode/v1/responses'))
         self.assertEqual(request['headers']['authorization'], 'Bearer offline-test-key')
         body = request['body']
-        self.assertEqual(body['model'], 'qwen3.8-max')
+        self.assertEqual(body['model'], 'qwen4-35b-a3b')
         self.assertTrue(body['stream'])
         self.assertTrue(body['enable_thinking'])
         self.assertEqual(body['instructions'], 'Answer briefly.')
@@ -262,7 +262,7 @@ class NonStreamingTests(unittest.IsolatedAsyncioTestCase):
     async def test_request_maps_output_and_usage(self):
         sources = [{'type': 'url', 'url': 'https://example.com/'}]
         fake = FakeDashScope((200, {
-            'id': 'resp_9', 'status': 'completed', 'model': 'qwen3.8-max', 'usage': USAGE,
+            'id': 'resp_9', 'status': 'completed', 'model': 'qwen4-35b-a3b', 'usage': USAGE,
             'tool_usage': {'web_search': {'num_requests': 1}},
             'output': [
                 {'id': 'rs_1', 'type': 'reasoning', 'summary': [], 'content': [{'type': 'reasoning_text', 'text': 'Short.'}]},
@@ -288,7 +288,7 @@ class NonStreamingTests(unittest.IsolatedAsyncioTestCase):
 class EventStreamParserTests(unittest.IsolatedAsyncioTestCase):
     async def test_parses_comments_multiline_data_and_missing_done(self):
         response = httpx.Response(200, content=b': keep-alive\n\ndata: {"a": 1}\n\ndata: {"b":\ndata: 2}\n\n')
-        events = [event async for event in _iter_sse(response, 'qwen3.8-max')]
+        events = [event async for event in _iter_sse(response, 'qwen4-35b-a3b')]
         self.assertEqual(events, [{'a': 1}, {'b': 2}])
 
 

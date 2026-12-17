@@ -176,7 +176,7 @@ class DashScopeResponsesModel(Model):
         """Create the model.
 
         Args:
-            model_name: The DashScope model, for example `qwen3.8-max`.
+            model_name: The DashScope model, for example `qwen4-35b-a3b`.
             api_key: The DashScope API key. It is sent only in the `Authorization` header.
             base_url: The OpenAI-compatible base URL. Requests go to `{base_url}/responses`.
             http_client: A client to reuse. When omitted, each request opens and closes its own.

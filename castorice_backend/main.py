@@ -183,7 +183,7 @@ def settle_cost(reference: str, amount: Decimal) -> None:
 EMBEDDING_MODEL = "text-embedding-v3"
 EMBEDDING_DIM = 1024
 EMBEDDING_BATCH_SIZE = 25
-GENERATION_MODEL = os.getenv("CHAT_MODEL", "qwen3.8-max")
+GENERATION_MODEL = os.getenv("CHAT_MODEL", "qwen4-35b-a3b")
 IMAGE_MODEL = os.getenv("IMAGE_MODEL", "qwen-image-3.0")
 VIDEO_MODEL = os.getenv("VIDEO_MODEL", "wan3.0-video-prime")
 
