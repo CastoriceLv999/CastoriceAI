@@ -17,13 +17,14 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from decimal import Decimal
 from typing import Any, Literal, Protocol
 
 from pydantic import BaseModel, Field
 
-from .pricing import CURRENCY, image_price, video_price
+from .pricing import CURRENCY, image_price, video_estimate
 from .text import DEFAULT_LANGUAGE, text
 from .tools import Attachment, CostEstimate, Media, Rendered, Source, ToolContext, ToolError, ToolSpec
 
@@ -60,7 +61,9 @@ class LocalServices(Protocol):
     def model(self, module: Literal['image', 'video']) -> str:
         """The model configured for image or video generation."""
 
-    async def search_documents(self, query: str, file_ids: Sequence[str], top_k: int) -> list[Passage]: ...
+    async def search_documents(self, query: str, file_ids: Sequence[str], top_k: int,
+                               charge: Callable[[Decimal], None]) -> list[Passage]:
+        """The passages most like `query`. What the search costs (embedding requests) goes to `charge`."""
 
     async def read_text(self, file_id: str) -> str:
         """The text in an uploaded image (OCR)."""
@@ -89,6 +92,8 @@ class TaskStore(TaskLog, Protocol):
     def unsettled_tasks(self, message_id: str | None = None) -> list[dict[str, Any]]: ...
 
     def finish_task(self, task_id: str, status: str, **fields: Any) -> bool: ...
+
+    def record_cost(self, kind: str, amount: Decimal, **fields: Any) -> None: ...
 
 
 class SearchDocuments(BaseModel):
@@ -147,7 +152,7 @@ def local_tools(services: LocalServices, tasks: TaskLog | None = None, *,
         documents = attached(context, 'document')
         if not documents:
             raise ToolError(text(context.lang, 'documents.missing'))
-        passages = await services.search_documents(args.query, [item.file_id for item in documents], args.top_k)
+        passages = await services.search_documents(args.query, [item.file_id for item in documents], args.top_k, context.charge)
         return [{'file_id': item.file_id, 'file': item.filename, 'page': item.page, 'text': item.text} for item in passages]
 
     async def ocr_image(context: ToolContext, args: ReadImageText) -> list[dict[str, Any]]:
@@ -207,8 +212,8 @@ def local_tools(services: LocalServices, tasks: TaskLog | None = None, *,
         return CostEstimate(price * args.n, CURRENCY) if price is not None else None
 
     def estimate_video(args: GenerateVideo) -> CostEstimate | None:
-        price = video_price(services.model('video'), args.resolution)
-        return CostEstimate(price * args.duration, CURRENCY) if price is not None else None
+        amount = video_estimate(services.model('video'), args.resolution, args.duration)
+        return CostEstimate(amount, CURRENCY) if amount is not None else None
 
     return (
         ToolSpec('search_documents', {'zh-CN': '正在检索文档', 'en-US': 'Searching documents'},
@@ -358,10 +363,21 @@ class VideoTasks:
             output = {'video': found.uri, 'duration': arguments.get('duration'), 'resolution': arguments.get('resolution'),
                       'task_id': task['id']}
             rendered = _render_video(output, arguments, lang)
-            self._log.finish_task(task['id'], 'SUCCEEDED', step_status='completed', summary=rendered.summary,
-                                  result={'uri': found.uri}, output=output,
-                                  artifacts=[{'kind': media.kind, 'uri': media.uri, 'title': media.title} for media in rendered.media])
+            if self._log.finish_task(task['id'], 'SUCCEEDED', step_status='completed', summary=rendered.summary,
+                                     result={'uri': found.uri}, output=output,
+                                     artifacts=[{'kind': media.kind, 'uri': media.uri, 'title': media.title} for media in rendered.media]):
+                self._record_cost(task, arguments)
         else:
             reason = found.message or text(lang, 'video.failed')
             self._log.finish_task(task['id'], found.status, step_status='failed', summary=text(lang, 'step.failed', reason=reason),
                                   error=found.message or None)
+
+    def _record_cost(self, task: Mapping[str, Any], arguments: Mapping[str, Any]) -> None:
+        """The turn counts a video only if it is ready before the turn ends; the daily cap counts the rest here."""
+        try:
+            model = self._services.model('video')
+            amount = video_estimate(model, str(arguments.get('resolution') or ''), int(arguments.get('duration') or 0))
+            if amount:
+                self._log.record_cost('video', amount, model=model, reference=task['id'])
+        except Exception:  # The video matters more than its cost record.
+            logger.exception('Could not record the cost of video task %s', task['id'])

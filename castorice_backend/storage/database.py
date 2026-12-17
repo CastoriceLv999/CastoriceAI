@@ -125,6 +125,22 @@ MIGRATIONS: tuple[str, ...] = (
     """
     ALTER TABLE tasks ADD COLUMN lang TEXT NOT NULL DEFAULT 'zh-CN';
     """,
+    # 3 (2026-12-17): costs outside agent turns, which the daily cost cap counts too: document
+    # embeddings, chat-page messages, Studio images and videos, and agent videos that finished after
+    # their turn stopped. `reference` names a cost settled later, such as a video's task id.
+    """
+    CREATE TABLE costs (
+        id INTEGER PRIMARY KEY,
+        kind TEXT NOT NULL,
+        model TEXT,
+        amount REAL NOT NULL,
+        currency TEXT NOT NULL,
+        reference TEXT,
+        created_at REAL NOT NULL
+    );
+    CREATE INDEX costs_by_time ON costs (created_at);
+    CREATE INDEX costs_by_reference ON costs (reference) WHERE reference IS NOT NULL;
+    """,
 )
 
 

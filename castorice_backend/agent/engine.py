@@ -103,7 +103,8 @@ class TurnLimits:
     """In CNY, like the prices. Token costs count only when the model's prices are known."""
     daily_cost_cap: Decimal | None = None
     spent_today: Decimal = Decimal(0)
-    """What earlier turns cost today, counted against `daily_cost_cap`."""
+    """What was spent earlier today (agent turns, chat messages, embeddings, Studio images and videos),
+    counted against `daily_cost_cap`."""
 
     def __post_init__(self) -> None:
         if self.max_steps < 1 or self.max_consecutive_failures < 1:

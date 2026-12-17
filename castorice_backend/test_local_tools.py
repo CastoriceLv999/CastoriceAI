@@ -18,7 +18,8 @@ from agent import events as ev
 from agent.api import agent_router, conversations_router
 from agent.engine import Turn, TurnLimits
 from agent.local_tools import Passage, VideoTask, VideoTasks, local_tools
-from agent.pricing import ModelPrice, image_price, money, price_for, video_price
+from agent.pricing import (ModelPrice, chat_cost, embedding_cost, image_price, money, price_for, search_cost, video_estimate,
+                           video_price)
 from agent.tools import BUILTIN_TOOLS, Attachment, ToolRegistry
 from providers.dashscope_responses import DEFAULT_BASE_URL
 from storage import AgentLog, Database
@@ -39,8 +40,9 @@ class FakeServices:
     def model(self, module):
         return {'image': 'qwen-image-3.0', 'video': 'wan3.0-video-prime'}[module]
 
-    async def search_documents(self, query, file_ids, top_k):
+    async def search_documents(self, query, file_ids, top_k, charge):
         self.calls.append(('search', query, list(file_ids), top_k))
+        charge(Decimal('0.001'))  # The embedding requests.
         return [Passage('doc1', 'report.pdf', 'Revenue grew 12% in 2026.\n\nCosts fell.', 0.03, page=3)]
 
     async def read_text(self, file_id):
@@ -83,7 +85,7 @@ class DocumentAndOcrTests(unittest.IsolatedAsyncioTestCase):
         fake = FakeDashScope(call('call_1', {'query': 'revenue'}, name='search_documents'), answer('Revenue grew 12%.'))
         tools = registry(services).select(['search_documents'], has_document=True)
         events = await collect(Turn(fake.model(), 'How did revenue change?', tools=tools, attachments=[DOCUMENT],
-                                    instructions='Be brief.'))
+                                    instructions='Be brief.', price=FREE))
 
         self.assertEqual(kinds(events), ['message.start', 'step.start', 'citation', 'step.end', 'text.delta', 'usage', 'message.end'])
         self.assertEqual(events[1].label, '正在检索文档')
@@ -93,6 +95,7 @@ class DocumentAndOcrTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(citation.quote, 'Revenue grew 12% in 2026. Costs fell.')
         self.assertEqual((events[3].summary, events[3].citations), ('找到 1 段相关内容', ['c1']))
         self.assertEqual(services.calls, [('search', 'revenue', ['doc1'], 5)])
+        self.assertEqual(of(events, 'usage')[0].cost, 0.001)  # What the search charged.
         first = fake.requests[0]['body']
         self.assertIn('Be brief.', first['instructions'])
         self.assertIn('report.pdf (文档, file_id: doc1)', first['instructions'])
@@ -232,6 +235,10 @@ class VideoTaskTests(unittest.IsolatedAsyncioTestCase):
                          [('a1', 'video', '/uploads/video_1.mp4', 'Butterflies over a flower sea')])
         task = self.log.task('task-1')
         self.assertEqual((task['status'], task['result']), ('SUCCEEDED', {'uri': '/uploads/video_1.mp4'}))
+        # The turn ended before the video, so its cost (5 s at 720P) is recorded for the daily cap.
+        self.assertEqual(self.log.spent_since(0), Decimal('3.6'))
+        self.assertEqual([tuple(row) for row in self.log.database.query('SELECT kind, model, reference FROM costs')],
+                         [('video', 'wan3.0-video-prime', 'task-1')])
         self.log.save_task('task-1', 'video', 'ABANDONED')  # A late write from the old turn changes nothing.
         self.assertEqual(self.log.task('task-1')['status'], 'SUCCEEDED')
         self.assertEqual((self.log.unsettled_tasks(), tasks.resume()), ([], 0))
@@ -245,6 +252,7 @@ class VideoTaskTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((step['status'], step['summary']), ('failed', 'Step failed: The prompt was refused.'))
         self.assertEqual(self.reply()['artifacts'], [])
         self.assertEqual((self.log.task('task-1')['status'], self.log.task('task-1')['error']), ('FAILED', 'The prompt was refused.'))
+        self.assertEqual(self.log.spent_since(0), 0)  # A failed video costs nothing.
 
     async def test_settle_takes_over_only_that_turns_unsettled_tasks_once(self):
         self.stopped_turn(message_id='msg_1', task_id='task-1')
@@ -268,6 +276,7 @@ class VideoTaskTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(tasks.settle('msg_1'), 1)
         self.assertEqual((tasks.following, services.calls), (frozenset(), []))
         self.assertEqual([item['uri'] for item in self.reply()['artifacts']], ['/uploads/video_9.mp4'])
+        self.assertEqual(self.log.spent_since(0), Decimal('3.6'))
 
     async def test_failed_status_checks_are_retried(self):
         self.stopped_turn()
@@ -346,6 +355,21 @@ class PriceTests(unittest.TestCase):
         self.assertEqual(video_price('wan3.0-video-prime', '1080P'), Decimal('1.44'))
         self.assertIsNone(video_price('another-video-model', '720P'))
         self.assertEqual(money(Decimal('3.6')), '3.60')
+        self.assertEqual(video_estimate('wan3.0-video-prime', '720P', 5), Decimal('3.6'))
+        self.assertEqual(video_estimate('wan3.0-video-prime', '720P', -1), Decimal('21.6'))  # Automatic length: 30 s.
+        self.assertIsNone(video_estimate('another-video-model', '720P', 5))
+
+    def test_costs_outside_agent_turns(self):
+        # qwen3.8-max: 12 CNY per million input tokens, 36 per million output tokens.
+        self.assertEqual(chat_cost('qwen3.8-max', 1000, 500), Decimal('0.03'))
+        self.assertEqual(chat_cost('qwen3.8-max', 1000, 500, searches=1), Decimal('0.033'))
+        self.assertEqual(chat_cost('my-local-model', 1000, 500), None)
+        self.assertEqual(chat_cost('my-local-model', 1000, 500, searches=2, strategy='max'), Decimal('0.008'))
+        self.assertEqual((search_cost(1), search_cost(1, 'max'), search_cost(1, 'new-strategy')),
+                         (Decimal('0.003'), Decimal('0.004'), Decimal('0.004')))
+        self.assertEqual(embedding_cost('text-embedding-v3', 2000), Decimal('0.001'))
+        self.assertEqual(embedding_cost('text-embedding-v4', 1_000_000), Decimal('0.5'))
+        self.assertIsNone(embedding_cost('bge-m3', 2000))
 
 
 class StoredTurnApiTests(unittest.TestCase):

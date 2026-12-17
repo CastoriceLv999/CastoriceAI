@@ -36,6 +36,43 @@ class MigrationTests(unittest.TestCase):
                 Database(path)
 
 
+class CostRecordTests(unittest.TestCase):
+    def setUp(self):
+        database = Database(':memory:')
+        self.addCleanup(database.close)
+        self.now = 1000.0
+        self.log = AgentLog(database, clock=lambda: self.now)
+
+    def test_the_daily_total_counts_turns_and_other_costs(self):
+        record = self.log.start_turn(conversation_id='conv_1', message_id='msg_1', prompt='Hi')
+        record.record(ev.Usage(cost=1.5, currency='CNY'))
+        record.record(ev.MessageEnd(message_id='msg_1', status='completed'))
+        self.log.record_cost('chat', Decimal('0.033'), model='qwen3.8-max')
+        self.log.record_cost('embedding', Decimal('0.001'), model='text-embedding-v3')
+        self.log.record_cost('video', Decimal('21.6'), model='wan3.0-video-prime', reference='task-1')
+        self.log.record_cost('chat', Decimal('1'), currency='USD')
+        self.assertEqual(self.log.spent_since(0), Decimal('23.134'))
+        self.assertEqual(self.log.spent_since(1001), Decimal(0))  # Only what was spent since then.
+        self.assertEqual(self.log.spent_since(0, currency='USD'), Decimal(1))
+
+        # A video's estimate is settled with what it cost; an unknown reference changes nothing.
+        self.assertTrue(self.log.settle_cost('task-1', Decimal('3.6')))
+        self.assertFalse(self.log.settle_cost('task-2', Decimal(0)))
+        self.assertEqual(self.log.spent_since(0), Decimal('5.134'))
+
+    def test_deleting_a_conversation_keeps_its_costs(self):
+        for number, cost in ((1, 2.0), (2, None)):
+            record = self.log.start_turn(conversation_id='conv_1', message_id=f'msg_{number}', prompt='Hi')
+            record.record(ev.Usage(cost=cost, currency='CNY' if cost else None))
+            record.record(ev.MessageEnd(message_id=f'msg_{number}', status='completed'))
+        self.now = 2000.0
+        self.assertTrue(self.log.delete_conversation('conv_1'))
+        self.assertEqual(self.log.conversations(), [])
+        self.assertEqual(self.log.spent_since(1000), Decimal(2))
+        self.assertEqual([tuple(row) for row in self.log.database.query('SELECT kind, amount, created_at FROM costs')],
+                         [('agent', 2.0, 1000.0)])
+
+
 class RecordedTurnTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         database = Database(':memory:')

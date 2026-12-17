@@ -32,7 +32,7 @@
                   <div class="button-row"><button @click="listModels(module[0])">刷新可选模型</button><button @click="checkCapabilities(module[0])">检查模型能力</button></div>
                 </article>
                 <article v-if="draft.budget" class="module-card">
-                  <h4>Agent 费用上限</h4><p>按百炼北京地域公开价计算模型与搜索费用；生图、生视频为估算价。达到上限后 Agent 不再请求模型或运行付费工具。0 表示不限制。</p>
+                  <h4>费用上限</h4><p>按百炼北京地域公开价计算模型、搜索与文档检索（嵌入）费用；生图、生视频为估算价。每轮上限用于 Agent；每日上限计入当天的全部费用：Agent、聊天、文档检索以及图片和视频创作。达到上限后不再发出付费请求。0 表示不限制。</p>
                   <label>每轮上限（元）<input type="number" min="0" max="100000" step="0.5" v-model.number="draft.budget.turn_cost_cap" /></label>
                   <label>每日上限（元）<input type="number" min="0" max="100000" step="1" v-model.number="draft.budget.daily_cost_cap" /></label>
                 </article>

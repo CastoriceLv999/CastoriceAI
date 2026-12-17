@@ -6,6 +6,9 @@
 the text, reasoning and usage when the turn ends. If the stream stops without `message.end`
 (the window closed), `TurnRecord.close()` stores what arrived, with status `cancelled`.
 
+Costs outside agent turns (document embeddings, chat-page messages, Studio images and videos) are
+stored with `record_cost()`; `spent_since()` adds them to the turns' costs for the daily cap.
+
 Background tasks (video generation) can outlive their turn. A task is *unsettled* while its stored
 step does not show its outcome: it is still running at DashScope, or it finished after the turn
 stopped waiting. `finish_task()` stores a late outcome in the step and the turn's artifacts.
@@ -93,6 +96,20 @@ class AgentLog:
                 'updated_at = excluded.updated_at, result = COALESCE(excluded.result, result), error = COALESCE(excluded.error, error)',
                 (task_id, kind, status, message_id, step_id, _dump(input) or '{}', _dump(result), error, lang, now, now))
 
+    def record_cost(self, kind: str, amount: Decimal, *, model: str | None = None, currency: str = 'CNY',
+                    reference: str | None = None) -> None:
+        """Stores a cost outside the agent turns, such as kind 'embedding', 'chat', 'image' or 'video'.
+        `reference` names it for `settle_cost()`."""
+        with self.database.transaction() as db:
+            db.execute('INSERT INTO costs (kind, model, amount, currency, reference, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+                       (kind, model, float(amount), currency, reference, self._clock()))
+
+    def settle_cost(self, reference: str, amount: Decimal) -> bool:
+        """Replaces an estimate with what was actually spent, such as 0 for a video that failed. False if
+        no cost has that reference."""
+        with self.database.transaction() as db:
+            return db.execute('UPDATE costs SET amount = ? WHERE reference = ?', (float(amount), reference)).rowcount > 0
+
     def close_interrupted_turns(self) -> int:
         """At startup: turns still marked running were cut off when the backend stopped. They are stored
         as cancelled, like a turn whose page went away. Returns how many."""
@@ -139,10 +156,12 @@ class AgentLog:
 
     # ------------------------------------------------------------ reading
     def spent_since(self, since: float, currency: str = 'CNY') -> Decimal:
-        """What finished agent turns started since `since` (a Unix time) cost."""
-        row = self.database.query("SELECT COALESCE(SUM(cost), 0) FROM messages "
-                                  "WHERE role = 'assistant' AND cost IS NOT NULL AND created_at >= ? AND currency = ?",
-                                  (since, currency))[0]
+        """What was spent since `since` (a Unix time): the finished agent turns started since then, and
+        the costs recorded with `record_cost()`."""
+        row = self.database.query("SELECT (SELECT COALESCE(SUM(cost), 0) FROM messages "
+                                  "WHERE role = 'assistant' AND cost IS NOT NULL AND created_at >= ? AND currency = ?) "
+                                  "+ (SELECT COALESCE(SUM(amount), 0) FROM costs WHERE created_at >= ? AND currency = ?)",
+                                  (since, currency, since, currency))[0]
         return Decimal(str(round(row[0], 6)))
 
     def task(self, task_id: str) -> dict[str, Any] | None:
@@ -205,7 +224,10 @@ class AgentLog:
         return {**dict(found[0]), 'messages': messages}
 
     def delete_conversation(self, conversation_id: str) -> bool:
+        """Deletes a conversation; its turns' costs move to the cost records, so the daily cap still counts them."""
         with self.database.transaction() as db:
+            db.execute("INSERT INTO costs (kind, model, amount, currency, created_at) SELECT 'agent', model, cost, COALESCE(currency, 'CNY'), created_at "
+                       "FROM messages WHERE conversation_id = ? AND role = 'assistant' AND cost > 0", (conversation_id,))
             return db.execute('DELETE FROM conversations WHERE id = ?', (conversation_id,)).rowcount > 0
 
     @staticmethod

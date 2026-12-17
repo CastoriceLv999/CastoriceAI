@@ -99,7 +99,7 @@ class HeroServices:
     def model(self, module):
         return {'image': 'qwen-image-3.0', 'video': 'wan3.0-video-prime'}[module]
 
-    async def search_documents(self, query, file_ids, top_k):
+    async def search_documents(self, query, file_ids, top_k, charge):
         self.calls.append(('search', query, list(file_ids)))
         return [passage for passage in PASSAGES if passage.file_id in file_ids]
 

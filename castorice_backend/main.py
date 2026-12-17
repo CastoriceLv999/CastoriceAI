@@ -13,6 +13,7 @@ from agent.charts import CHART_TOOL
 from agent.files import file_tools
 from agent.web_search import hybrid_web_search
 from agent.local_tools import Passage, VideoTask, VideoTasks, local_tools
+from agent.pricing import chat_cost, embedding_cost, image_price, money, video_estimate, video_price
 from agent.tools import BUILTIN_TOOLS, ToolError, ToolRegistry
 from storage import AgentLog, Database
 from configuration import MAX_FOLDERS, Configuration
@@ -21,6 +22,7 @@ from settings_api import settings_router
 from local_chat import chat_events
 import httpx
 from datetime import datetime
+from decimal import Decimal
 import numpy as np
 from rank_bm25 import BM25Okapi
 import jieba, PyPDF2, pdfplumber, pandas as pd, pytesseract
@@ -138,6 +140,46 @@ app.include_router(settings_router(configuration, SETTINGS_ASSETS, rag_cache.cle
 agent_log = AgentLog(Database(DATA_DIR / 'castorice.db'))
 # Closing the last connection also merges the WAL file back into castorice.db.
 atexit.register(agent_log.database.close)
+
+
+# ==================== Costs and the daily cap ====================
+# Agent turns store their own costs. Everything else that costs money is recorded here, so the daily
+# cap (Settings → Models) counts it too: document embeddings, chat-page messages, Studio images and videos.
+def spent_today() -> Decimal:
+    midnight = datetime.now().astimezone().replace(hour=0, minute=0, second=0, microsecond=0)
+    return agent_log.spent_since(midnight.timestamp())
+
+
+def check_daily_cap(estimate: Decimal | None = None) -> None:
+    """Refuses a paid request once today's costs have reached the daily cap, or would pass it with the
+    request's `estimate`."""
+    cap = Decimal(str(configuration.value['budget'].get('daily_cost_cap') or 0))
+    if cap <= 0:
+        return
+    spent = spent_today()
+    if spent >= cap:
+        raise HTTPException(429, f'今日费用已达每日上限 {money(cap)} 元，请明天再试，或在设置 → 模型中调整上限')
+    if estimate is not None and spent + estimate > cap:
+        raise HTTPException(429, f'预计费用 {money(estimate)} 元，加上今日已用的 {money(spent)} 元将超过每日上限 '
+                                 f'{money(cap)} 元，因此未发送；可在设置 → 模型中调整上限')
+
+
+def record_cost(kind: str, amount: Decimal | None, *, model: str | None = None, reference: str | None = None) -> None:
+    """A storage error is logged, not raised: the request has been paid for and its answer still counts."""
+    if amount is None or (amount <= 0 and reference is None):
+        return
+    try:
+        agent_log.record_cost(kind, amount, model=model, reference=reference)
+    except Exception as exc:
+        print(f"[Cost Record Error] {type(exc).__name__}: {exc}")
+
+
+def settle_cost(reference: str, amount: Decimal) -> None:
+    try:
+        agent_log.settle_cost(reference, amount)
+    except Exception as exc:
+        print(f"[Cost Record Error] {type(exc).__name__}: {exc}")
+
 EMBEDDING_MODEL = "text-embedding-v3"
 EMBEDDING_DIM = 1024
 EMBEDDING_BATCH_SIZE = 25
@@ -339,20 +381,22 @@ def _extract_embeddings_safe(resp):
         print(f"[Embedding Extract Error] {type(e).__name__}: {e}")
         return None
 
-def _get_embeddings_batch(texts: list[str]):
+def _get_embeddings_batch(texts: list[str], route):
+    """One embedding request: (vectors, the input tokens the provider reported or 0), or None if it failed."""
     if not texts:
-        return np.array([]).reshape(0, EMBEDDING_DIM)
+        return np.array([]).reshape(0, EMBEDDING_DIM), 0
     try:
-        route = configuration.runtime('embedding')
         if route['provider'] != 'dashscope':
             with httpx.Client(timeout=180, trust_env=False) as client:
                 if route['provider'] == 'ollama':
                     response = client.post(route['base_url'] + '/api/embed', json={'model': route['model'], 'input': texts})
                     response.raise_for_status()
-                    return np.asarray(response.json()['embeddings'], dtype=np.float32)
+                    return np.asarray(response.json()['embeddings'], dtype=np.float32), 0
                 response = client.post(route['base_url'] + '/embeddings', json={'model': route['model'], 'input': texts}, headers={'Authorization': 'Bearer ' + route['api_key']})
                 response.raise_for_status()
-                return np.asarray([x['embedding'] for x in sorted(response.json()['data'], key=lambda x: x['index'])], dtype=np.float32)
+                data = response.json()
+                tokens = (data.get('usage') or {}).get('total_tokens') or 0
+                return np.asarray([x['embedding'] for x in sorted(data['data'], key=lambda x: x['index'])], dtype=np.float32), tokens
         resp = TextEmbedding.call(model=route['model'], input=texts, api_key=route['api_key'])
         status_code = _safe_getattr(resp, 'status_code', 200)
         if status_code != 200:
@@ -362,7 +406,7 @@ def _get_embeddings_batch(texts: list[str]):
             return None
         result = _extract_embeddings_safe(resp)
         if result is not None and len(result) == len(texts):
-            return result
+            return result, _safe_getattr(_safe_getattr(resp, 'usage'), 'total_tokens', 0) or 0
         print(f"[Embedding Error] 返回维度不匹配: 期望 {len(texts)}, 实际 {len(result) if result is not None else None}")
         return None
     except Exception as e:
@@ -390,15 +434,25 @@ def _extract_reasoning_safe(message):
     
     return result
 
-def get_embeddings(texts: list[str]) -> np.ndarray:
+def get_embeddings(texts: list[str], spend=None) -> np.ndarray:
+    """What each request costs goes to `spend(amount)` (an agent turn's), or else to the cost records."""
     if not texts:
         return np.array([]).reshape(0, EMBEDDING_DIM)
+    route = configuration.runtime('embedding')
     all_embeddings = []
     for i in range(0, len(texts), EMBEDDING_BATCH_SIZE):
         batch = texts[i:i + EMBEDDING_BATCH_SIZE]
-        batch_vec = _get_embeddings_batch(batch)
-        if batch_vec is None:
+        result = _get_embeddings_batch(batch, route)
+        if result is None:
             raise HTTPException(502, '嵌入模型请求失败，请检查文档检索连接；不会自动转云端')
+        batch_vec, tokens = result
+        if route['provider'] != 'ollama':
+            # Without a reported count, one token per character: about right for Chinese, high for English.
+            cost = embedding_cost(route['model'], tokens or sum(len(text) for text in batch))
+            if cost and spend is not None:
+                spend(cost)
+            elif cost:
+                record_cost('embedding', cost, model=route['model'])
         all_embeddings.append(batch_vec)
     return np.vstack(all_embeddings)
 
@@ -440,7 +494,7 @@ def cosine_similarity(q_vec: np.ndarray, doc_vecs: np.ndarray) -> np.ndarray:
     return dot / (np.linalg.norm(q_vec) + 1e-9) / (np.linalg.norm(doc_vecs, axis=1) + 1e-9)
 
 # ==================== RAG ====================
-def build_rag_for_file(fid: str):
+def build_rag_for_file(fid: str, spend=None):
     signature = json.dumps(configuration.value['modules']['embedding'], sort_keys=True)
     if fid in rag_cache and rag_cache[fid].get('embedding_signature') == signature:
         rag_cache.move_to_end(fid)
@@ -455,7 +509,7 @@ def build_rag_for_file(fid: str):
     chunks = splitter.split_text(text)
     if not chunks:
         return None
-    vecs = get_embeddings(chunks)
+    vecs = get_embeddings(chunks, spend)
     tokens = [list(jieba.cut_for_search(c)) for c in chunks]
     bm25 = BM25Okapi(tokens)
     rag = {"chunks": chunks, "vecs": vecs, "bm25": bm25, "fname": meta["filename"], 'embedding_signature': signature}
@@ -466,13 +520,14 @@ def build_rag_for_file(fid: str):
         print(f"[自动释放内存] 移除文件: {removed[0]}")
     return rag
 
-def retrieve_passages(query: str, fids: list[str], top_k: int = 4):
-    """Hybrid retrieval: dense and BM25 rankings merged by reciprocal rank fusion (k = 60)."""
-    indexes = [(fid, build_rag_for_file(fid)) for fid in fids if fid in file_store]
+def retrieve_passages(query: str, fids: list[str], top_k: int = 4, spend=None):
+    """Hybrid retrieval: dense and BM25 rankings merged by reciprocal rank fusion (k = 60). `spend` as
+    in get_embeddings()."""
+    indexes = [(fid, build_rag_for_file(fid, spend)) for fid in fids if fid in file_store]
     indexes = [(fid, rag) for fid, rag in indexes if rag and rag["chunks"]]
     if not indexes:
         return []
-    q_vec = get_embeddings([query])[0]
+    q_vec = get_embeddings([query], spend)[0]
     q_tokens = list(jieba.cut_for_search(query))
     k = 60
     all_results = []
@@ -577,8 +632,27 @@ async def build_messages(req: ChatRequest):
             ds_messages.append({"role": "assistant", "content": [{"text": content}]})
     return ds_messages
 
+# ==================== Chat-page costs ====================
+def _searched(response) -> bool:
+    """Whether a generation response shows web search results."""
+    return bool(_safe_getattr(_safe_getattr(_safe_getattr(response, 'output'), 'search_info'), 'search_results'))
+
+
+def _chat_cost(model, usage, searched=False):
+    """What a chat-page message cost, from the usage DashScope reported with it: tokens, and the web searches
+    it lists (one, if the answer shows search results without a count)."""
+    if usage is None:
+        return None
+    search = _safe_getattr(_safe_getattr(usage, 'plugins'), 'search')
+    searches = int(_safe_getattr(search, 'count', 0) or 0) or int(searched)
+    return chat_cost(model, int(_safe_getattr(usage, 'input_tokens', 0) or 0), int(_safe_getattr(usage, 'output_tokens', 0) or 0),
+                     searches, _safe_getattr(search, 'strategy'))
+
+
 # ==================== 流式适配器（Chat 模块使用）====================
-async def dashscope_stream_adapter(response_generator, enable_thinking: bool = False):
+async def dashscope_stream_adapter(response_generator, enable_thinking: bool = False, on_usage=None):
+    """`on_usage(usage, searched)` gets the usage of the last chunk (the whole answer so far) when the
+    stream ends, also when the page goes away first."""
     loop = asyncio.get_event_loop()
     
     def _next(gen):
@@ -587,56 +661,63 @@ async def dashscope_stream_adapter(response_generator, enable_thinking: bool = F
         except StopIteration:
             return None, True
     
-    while True:
-        item, done = await loop.run_in_executor(None, _next, response_generator)
-        if done:
-            break
-        
-        status_code = _safe_getattr(item, 'status_code', 200)
-        if status_code != 200:
-            err_msg = _safe_getattr(item, 'message', 'Unknown streaming error')
-            yield sse({"error": f"API Error: {err_msg}"})
-            return
-        
-        try:
-            output = item.output
-            if not output or not output.choices:
+    usage, searched = None, False
+    try:
+        while True:
+            item, done = await loop.run_in_executor(None, _next, response_generator)
+            if done:
+                break
+            
+            status_code = _safe_getattr(item, 'status_code', 200)
+            if status_code != 200:
+                err_msg = _safe_getattr(item, 'message', 'Unknown streaming error')
+                yield sse({"error": f"API Error: {err_msg}"})
+                return
+            usage = _safe_getattr(item, 'usage') or usage
+            searched = searched or _searched(item)
+            
+            try:
+                output = item.output
+                if not output or not output.choices:
+                    continue
+                
+                choice = output.choices[0]
+                if isinstance(choice, dict):
+                    message = choice.get('message', {})
+                else:
+                    message = getattr(choice, 'message', None) or {}
+                
+                if not message:
+                    continue
+                
+                content_list = _safe_getattr(message, 'content', None)
+                if isinstance(content_list, list):
+                    text = "".join(c.get("text", "") for c in content_list if isinstance(c, dict))
+                else:
+                    text = str(content_list) if content_list is not None else ""
+                
+                payload = {}
+                if text and text.strip():
+                    payload["content"] = text
+                
+                # ========== 修复：使用安全的 reasoning 提取，过滤空值 ==========
+                if enable_thinking:
+                    reasoning = _extract_reasoning_safe(message)
+                    if reasoning:  # 只有非空才发送
+                        payload["reasoning"] = reasoning
+                # ============================================================
+                
+                if payload:
+                    yield f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+            
+            except (AttributeError, IndexError, KeyError) as e:
+                print(f"[Stream Parse Warning] {e}")
                 continue
-            
-            choice = output.choices[0]
-            if isinstance(choice, dict):
-                message = choice.get('message', {})
-            else:
-                message = getattr(choice, 'message', None) or {}
-            
-            if not message:
-                continue
-            
-            content_list = _safe_getattr(message, 'content', None)
-            if isinstance(content_list, list):
-                text = "".join(c.get("text", "") for c in content_list if isinstance(c, dict))
-            else:
-                text = str(content_list) if content_list is not None else ""
-            
-            payload = {}
-            if text and text.strip():
-                payload["content"] = text
-            
-            # ========== 修复：使用安全的 reasoning 提取，过滤空值 ==========
-            if enable_thinking:
-                reasoning = _extract_reasoning_safe(message)
-                if reasoning:  # 只有非空才发送
-                    payload["reasoning"] = reasoning
-            # ============================================================
-            
-            if payload:
-                yield f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
         
-        except (AttributeError, IndexError, KeyError) as e:
-            print(f"[Stream Parse Warning] {e}")
-            continue
-    
-    yield "data: [DONE]\n\n"
+        yield "data: [DONE]\n\n"
+    finally:
+        if on_usage is not None and usage is not None:
+            on_usage(usage, searched)
 
 # ==================== 图像生成 ====================
 class ImageGenRequest(BaseModel):
@@ -679,6 +760,8 @@ async def generate_image(req: ImageGenRequest):
         raise HTTPException(400, "提示词不能为空")
     if len(req.files) > 3:
         raise HTTPException(400, "参考图最多 3 张")
+    price = image_price(route['model'])
+    check_daily_cap(price * req.n if price is not None else None)
     content = []
     for fid in req.files:
         if fid not in file_store:
@@ -718,6 +801,8 @@ async def generate_image(req: ImageGenRequest):
                     image_urls.append(c['image'])
         if not image_urls:
             raise HTTPException(502, "模型未返回图片")
+        if price is not None:
+            record_cost('image', price * len(image_urls), model=route['model'])
         return {"success": True, "urls": image_urls, "count": len(image_urls)}
     except HTTPException:
         raise
@@ -773,6 +858,8 @@ async def generate_video(req: VideoGenRequest):
             video_files.append(abs_path)
         elif ftype == "image":
             image_files.append(abs_path)
+    estimate = video_estimate(route['model'], req.resolution, req.duration)
+    check_daily_cap(estimate)
     mode = infer_video_mode_from_files(video_files, image_files)
     if mode == "edit" and video_files:
         media_list.append({"type": "reference_video", "url": f"file://{video_files[0]}"})
@@ -811,7 +898,10 @@ async def generate_video(req: VideoGenRequest):
         task_id = getattr(output, 'task_id', None)
         if not task_id:
             raise HTTPException(502, "模型未返回 task_id")
+        # Counted as estimated now, in case the page is closed before the video is ready; query_task() settles it.
+        record_cost('video', estimate, model=route['model'], reference=task_id)
         video_task_cache[task_id] = {
+            "price": video_price(route['model'], req.resolution),
             "status": "PENDING",
             "result": {"videos": []},
             "created_at": datetime.now().isoformat(),
@@ -859,6 +949,9 @@ async def query_task(task_id: str):
         task_status = getattr(output, 'task_status', 'PENDING')
         cached["status"] = task_status
         if task_status == 'SUCCEEDED':
+            seconds = _video_seconds(status)
+            if seconds and cached.get("price") is not None:
+                settle_cost(task_id, cached["price"] * Decimal(str(seconds)))
             result = status
             result_output = _safe_getattr(result, 'output', None)
             raw_videos = []
@@ -873,6 +966,7 @@ async def query_task(task_id: str):
         elif task_status == 'FAILED':
             error_msg = getattr(output, 'message', 'Unknown error')
             cached["status"] = "FAILED"
+            settle_cost(task_id, Decimal(0))  # A failed video is not billed.
             return {"task_id": task_id, "status": "FAILED", "error": error_msg}
         else:
             progress = estimate_progress(task_status)
@@ -880,6 +974,15 @@ async def query_task(task_id: str):
     except Exception as e:
         print(f"[Task Query Error] {type(e).__name__}: {e}")
         raise HTTPException(502, f"任务查询失败: {e}")
+
+def _video_seconds(response) -> float | None:
+    """How long the finished video is, if DashScope says so in the task's usage."""
+    usage = _safe_getattr(response, 'usage')
+    for key in ('output_video_duration', 'video_duration', 'duration'):
+        value = _safe_getattr(usage, key)
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
+            return float(value)
+    return None
 
 def estimate_progress(task_status: str) -> int:
     progress_map = {
@@ -912,6 +1015,10 @@ def chat_route(req):
         raise HTTPException(400, '模型名称无效')
     if route['provider'] != 'ollama' and not route['api_key']:
         raise HTTPException(400, '请在设置的连接与 API 中配置密钥，或切换本机 Ollama')
+    # DashScope answers, and DashScope embeddings for attached documents, count toward the daily cap.
+    documents = any(kind not in ('image', 'video') for kind in kinds)
+    if route['provider'] == 'dashscope' or (documents and configuration.runtime('embedding')['provider'] == 'dashscope'):
+        check_daily_cap()
     return route
 
 @app.post("/api/chat")
@@ -943,6 +1050,7 @@ async def chat(req: ChatRequest):
             code = _safe_getattr(response, 'code', 'Unknown')
             msg = _safe_getattr(response, 'message', 'No message')
             raise HTTPException(502, f"DashScope error {code}: {msg}")
+        record_cost('chat', _chat_cost(route['model'], _safe_getattr(response, 'usage'), _searched(response)), model=route['model'])
         
         output = response.output
         if output and output.choices:
@@ -999,9 +1107,12 @@ async def chat_stream(req: ChatRequest):
     loop = asyncio.get_event_loop()
     response_gen = await loop.run_in_executor(None, sync_stream)
     
+    def spent(usage, searched):
+        record_cost('chat', _chat_cost(route['model'], usage, searched), model=route['model'])
+
     async def gen():
         try:
-            async for chunk in dashscope_stream_adapter(response_gen, req.thinking):
+            async for chunk in dashscope_stream_adapter(response_gen, req.thinking, on_usage=spent):
                 yield chunk
         except Exception as e:
             print(f"[Stream Error] {e}")
@@ -1061,8 +1172,13 @@ class AgentServices:
     def model(self, module):
         return configuration.value['modules'][module]['model']
 
-    async def search_documents(self, query, file_ids, top_k):
-        hits = await asyncio.to_thread(retrieve_passages, query, list(file_ids), top_k)
+    async def search_documents(self, query, file_ids, top_k, charge):
+        costs = []
+        try:
+            hits = await asyncio.to_thread(retrieve_passages, query, list(file_ids), top_k, costs.append)
+        finally:
+            if costs:  # The embedding requests, also when a later one failed.
+                charge(sum(costs, Decimal(0)))
         return [Passage(file_id=hit["fid"], filename=hit["fname"], text=hit["chunk"], score=hit["score"]) for hit in hits]
 
     async def read_text(self, file_id):

@@ -4,6 +4,8 @@ import json
 import tempfile
 import os
 import unittest
+from collections import OrderedDict
+from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -12,6 +14,7 @@ from fastapi.testclient import TestClient
 import isolated_data  # Before main: the tests get a data folder of their own.
 import main
 from configuration import Configuration
+from storage import AgentLog, Database
 
 
 class TestDataFolder(unittest.TestCase):
@@ -117,6 +120,119 @@ class Regressions(unittest.TestCase):
             result = TestClient(main.app).post('/api/generate/video', json={'prompt': 'test', 'duration': 1})
             self.assertEqual(result.status_code, 400)
             call.assert_not_called()
+
+
+def chat_answer(text='ok', **usage):
+    return SimpleNamespace(status_code=200, usage=usage or None,
+                           output=SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=[{'text': text}], reasoning_content=''))]))
+
+
+def embeddings(model, input, api_key):
+    """TextEmbedding.call: 1,000 tokens per text."""
+    return {'status_code': 200, 'output': {'embeddings': [{'embedding': [1.0, float(index), 0.5]} for index, _ in enumerate(input)]},
+            'usage': {'total_tokens': 1000 * len(input)}}
+
+
+class DailyCosts(unittest.TestCase):
+    """Chat-page messages, embeddings and Studio images and videos count toward the daily cap, and stop there."""
+
+    CHAT = {'messages': [{'role': 'user', 'content': 'hi'}], 'connection': 'bailian', 'model': 'qwen3.8-max'}
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        database = Database(':memory:')
+        self.addCleanup(database.close)
+        self.log = AgentLog(database)
+        for name, value in (('configuration', Configuration(self.root)), ('agent_log', self.log), ('rag_cache', OrderedDict()),
+                            ('video_task_cache', {})):
+            patcher = patch.object(main, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        environment = patch.dict(os.environ, {'DASHSCOPE_API_KEY': 'offline-test-key'})
+        environment.start()
+        self.addCleanup(environment.stop)
+        self.client = TestClient(main.app)
+
+    def costs(self):
+        return [(row['kind'], round(row['amount'], 6), row['reference']) for row in self.log.database.query('SELECT * FROM costs ORDER BY id')]
+
+    def test_chat_messages_record_their_tokens_and_searches(self):
+        # qwen3.8-max: 1,000 input tokens 0.012 CNY, 500 output tokens 0.018 CNY, one search 0.003 CNY.
+        answer = chat_answer(input_tokens=1000, output_tokens=500, plugins={'search': {'count': 1, 'strategy': 'turbo'}})
+        with patch.object(main.MultiModalConversation, 'call', return_value=answer):
+            self.assertEqual(self.client.post('/api/chat', json={**self.CHAT, 'enable_search': True}).status_code, 200)
+        chunks = [chat_answer('o', input_tokens=1000, output_tokens=250), chat_answer('k', input_tokens=1000, output_tokens=500)]
+        with patch.object(main.MultiModalConversation, 'call', return_value=iter(chunks)):
+            response = self.client.post('/api/chat/stream', json=self.CHAT)
+            self.assertIn('[DONE]', response.text)
+        # The stream counts once, with its last chunk's usage, which covers the whole answer.
+        self.assertEqual(self.costs(), [('chat', 0.033, None), ('chat', 0.03, None)])
+        self.assertEqual(self.log.spent_since(0), Decimal('0.063'))
+
+    def test_paid_requests_stop_at_the_daily_cap(self):
+        self.log.record_cost('chat', Decimal(50))
+        requests = (('/api/chat', self.CHAT), ('/api/chat/stream', self.CHAT), ('/api/generate/image', {'prompt': 'x'}),
+                    ('/api/generate/video', {'prompt': 'x'}))
+        with patch.object(main.MultiModalConversation, 'call') as call, patch.object(main.VideoSynthesis, 'async_call') as video:
+            for path, body in requests:
+                response = self.client.post(path, json=body)
+                self.assertEqual(response.status_code, 429, path)
+                self.assertIn('每日上限 50.00 元', response.json()['detail'])
+            call.assert_not_called()
+            video.assert_not_called()
+
+        async def local_answer(route, messages, thinking, search):
+            yield {'content': 'local', 'reasoning': ''}
+        with patch.object(main, 'chat_events', local_answer):  # A local model costs nothing, so it still answers.
+            response = self.client.post('/api/chat', json={**self.CHAT, 'connection': 'ollama', 'model': 'qwen3.5:4b'})
+            self.assertEqual(response.json()['content'], 'local')
+        main.configuration.value['budget']['daily_cost_cap'] = 0  # 0: no cap.
+        with patch.object(main.MultiModalConversation, 'call', return_value=chat_answer()):
+            self.assertEqual(self.client.post('/api/chat', json=self.CHAT).status_code, 200)
+
+    def test_an_estimate_over_what_is_left_is_refused(self):
+        self.log.record_cost('chat', Decimal('49.5'))
+        image = SimpleNamespace(status_code=200, output=SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(
+            content=[{'image': 'https://example.invalid/1.png'}, {'image': 'https://example.invalid/2.png'}]))]))
+        with patch.object(main.MultiModalConversation, 'call', return_value=image) as call:
+            response = self.client.post('/api/generate/image', json={'prompt': 'x', 'n': 3})  # 0.75 CNY
+            self.assertEqual(response.status_code, 429)
+            self.assertIn('预计费用 0.75 元', response.json()['detail'])
+            call.assert_not_called()
+            self.assertEqual(self.client.post('/api/generate/image', json={'prompt': 'x', 'n': 2}).status_code, 200)  # 0.50 CNY
+        self.assertEqual(self.costs()[1:], [('image', 0.5, None)])
+
+    def test_studio_videos_count_as_estimated_until_the_outcome_is_known(self):
+        submitted = iter(['task-1', 'task-2'])
+        def submit(**arguments):
+            return SimpleNamespace(status_code=200, output=SimpleNamespace(task_id=next(submitted)))
+        outcomes = {'task-1': SimpleNamespace(status_code=200, output=SimpleNamespace(task_status='SUCCEEDED', video_url=None),
+                                              usage={'video_duration': 5}),
+                    'task-2': SimpleNamespace(status_code=200, output=SimpleNamespace(task_status='FAILED', message='refused'))}
+        with patch.object(main.VideoSynthesis, 'async_call', side_effect=submit), \
+                patch.object(main.VideoSynthesis, 'fetch', side_effect=lambda task, api_key: outcomes[task.output.task_id]):
+            for _ in range(2):  # Automatic length: estimated at 30 s of 720P, 21.60 CNY.
+                self.assertEqual(self.client.post('/api/generate/video', json={'prompt': 'x', 'resolution': '720P', 'duration': -1}).status_code, 200)
+            self.assertEqual(self.costs(), [('video', 21.6, 'task-1'), ('video', 21.6, 'task-2')])
+            self.assertEqual(self.client.get('/api/tasks/task-1').json()['status'], 'SUCCEEDED')
+            self.assertEqual(self.client.get('/api/tasks/task-2').json()['status'], 'FAILED')
+        self.assertEqual(self.costs(), [('video', 3.6, 'task-1'), ('video', 0.0, 'task-2')])
+
+    def test_embeddings_are_recorded_or_charged_to_the_agent_turn(self):
+        with patch.object(main.TextEmbedding, 'call', side_effect=embeddings):
+            main.get_embeddings(['a', 'b'])  # The chat page: 2,000 tokens at 0.5 CNY per million.
+            self.assertEqual(self.costs(), [('embedding', 0.001, None)])
+            path = self.root / 'report.txt'
+            path.write_text('Revenue grew 12% in 2026, and costs fell by a third over the same year.', encoding='utf-8')
+            charged = []
+            with patch.object(main, 'file_store', {'doc1': {'filename': 'report.txt', 'type': 'text', 'path': path}}):
+                passages = asyncio.run(main.agent_services.search_documents('revenue', ['doc1'], 3, charged.append))
+        self.assertEqual([item.file_id for item in passages], ['doc1'])
+        # An agent turn's search: the document's chunk and the query, charged to the turn in one amount.
+        self.assertEqual(charged, [Decimal('0.001')])
+        self.assertEqual(len(self.costs()), 1)
 
 
 if __name__ == '__main__':
