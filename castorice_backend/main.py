@@ -8,7 +8,6 @@ from urllib.parse import urlsplit
 from dotenv import load_dotenv
 from collections import OrderedDict
 from typing import Literal
-from agent_tools import build_request, agent_events
 from agent.api import agent_router, conversations_router
 from agent.charts import CHART_TOOL
 from agent.files import file_tools
@@ -143,10 +142,8 @@ EMBEDDING_MODEL = "text-embedding-v3"
 EMBEDDING_DIM = 1024
 EMBEDDING_BATCH_SIZE = 25
 GENERATION_MODEL = os.getenv("CHAT_MODEL", "qwen3.8-max")
-AGENT_MODEL = os.getenv("AGENT_MODEL", "qwen3.8-max")
 IMAGE_MODEL = os.getenv("IMAGE_MODEL", "qwen-image-3.0")
 VIDEO_MODEL = os.getenv("VIDEO_MODEL", "wan3.0-video-prime")
-RESPONSES_BASE_URL = os.getenv("RESPONSES_BASE_URL", "https://dashscope.aliyuncs.com/compatible-mode/v1")
 
 # ==================== 视频生成配置 ====================
 video_task_cache = {}
@@ -505,12 +502,6 @@ class ChatRequest(BaseModel):
     enable_search: bool = False  # ← 新增：联网搜索开关
     connection: str | None = None
     model: str | None = None
-
-class AgentRequest(BaseModel):
-    messages: list
-    tool: str = "auto"
-    files: list[str] = Field(default_factory=list)
-    thinking: bool = True
 
 # ==================== 构建 DashScope 原生消息 ====================
 async def build_messages(req: ChatRequest):
@@ -1031,38 +1022,6 @@ def index():
 def sse(payload):
     return "data: " + json.dumps(payload, ensure_ascii=False) + "\n\n"
 
-
-def get_agent_events(req, messages, tools):
-    module = req.tool if req.tool in ('search_image', 'image_search') else 'agent'
-    route = configuration.runtime(module)
-    return agent_events(req, messages, tools, api_key=route['api_key'],
-                        base_url=route['base_url'], model=route['model'])
-
-
-@app.post("/api/agent")
-async def agent_endpoint(req: AgentRequest):
-    messages, tools = build_request(req, file_store)
-    result = {"content": "", "reasoning": "", "images": [], "tool_calls": []}
-    async for event in get_agent_events(req, messages, tools):
-        if event.get("error"):
-            raise HTTPException(502, event["error"])
-        for key in ("content", "reasoning"):
-            result[key] += event.get(key, "")
-        if event.get("images"):
-            result["images"].extend(event["images"])
-        if event.get("tool_name") and not event.get("tool_calling"):
-            result["tool_calls"].append({"tool": event["tool_name"], "status": "done"})
-    return result
-
-
-@app.post("/api/agent/stream")
-async def agent_stream(req: AgentRequest):
-    messages, tools = build_request(req, file_store)
-    async def generate():
-        async for event in get_agent_events(req, messages, tools):
-            yield sse(event)
-        yield "data: [DONE]\n\n"
-    return StreamingResponse(generate(), media_type="text/event-stream")
 
 # ==================== Agent engine (agent/), event protocol v1 ====================
 async def save_generated_image(url: str) -> str:

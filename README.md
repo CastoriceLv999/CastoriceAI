@@ -102,8 +102,8 @@ are grouped under Advanced, with a reset action scoped to the current mode.
 | IMAGE_MODEL | qwen-image-3.0 |
 | VIDEO_MODEL | wan3.0-video-prime |
 
-`RESPONSES_BASE_URL` optionally overrides the Agent endpoint. The default is
-`https://dashscope.aliyuncs.com/compatible-mode/v1`.
+`RESPONSES_BASE_URL` optionally overrides the address of the default DashScope
+connection. The default is `https://dashscope.aliyuncs.com/compatible-mode/v1`.
 Model permissions and quota are managed in the user's Alibaba Cloud account.
 Video requests can incur charges; the verification below did not submit any.
 

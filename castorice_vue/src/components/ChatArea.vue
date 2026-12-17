@@ -14,7 +14,7 @@
         <article v-for="(msg, index) in visibleMessages" :key="messageKey(msg)" class="message-row" :class="{ 'from-user': msg.role === 'user', 'is-error': msg.isError || msg.isAgentError }">
           <img class="message-avatar" :src="msg.role === 'user' ? appearance.user_avatar || '/avatars/dania.png' : appearance.assistant_avatar || '/avatars/Castorice.gif'" :style="{borderRadius:appearance.avatar_shape==='rounded'?'12px':'50%'}" :alt="msg.role === 'user' ? appearance.user_name : appearance.assistant_name" />
           <div class="message-main">
-            <div class="message-author">{{ msg.role === 'user' ? appearance.user_name : appearance.assistant_name }}<span v-if="msg === streamingMsg" class="live-label">{{ label('正在生成', 'Generating') }}</span></div>
+            <div class="message-author">{{ msg.role === 'user' ? appearance.user_name : appearance.assistant_name }}<span v-if="msg.role === 'user' && msg.command" class="command-label">/{{ msg.command }}</span><span v-if="msg === streamingMsg" class="live-label">{{ label('正在生成', 'Generating') }}</span></div>
             <details v-if="msg.reasoning" class="reasoning-panel">
               <summary>{{ label('思考过程', 'Reasoning') }}</summary>
               <MessageContent :text="msg.reasoning" />
@@ -133,7 +133,7 @@ const editingMessage = ref(null)
 const editText = ref('')
 const editFiles = ref([])
 const hasQuestion = index => props.messages.slice(0, index).some(message => message.role === 'user')
-function startEdit(message) { editingMessage.value = message; editText.value = message.content; editFiles.value = [...(message.files || [])] }
+function startEdit(message) { editingMessage.value = message; editText.value = message.command ? `/${message.command} ${message.content}` : message.content; editFiles.value = [...(message.files || [])] }
 function saveEdit(index) {
   if (props.busy || !editText.value.trim()) return
   emit('edit-message', { index, text: editText.value.trim(), files: editFiles.value })
@@ -252,6 +252,7 @@ defineExpose({ jumpToLatest })
 .message-main { min-width: 0; max-width: min(92%, 880px); flex: 1; }
 .message-author { color: #ccc5de; font-size: 12px; margin: 0 0 8px; display: flex; gap: 12px; align-items: center; }
 .live-label { color: #c7b0ff; font-size: 11px; }
+.command-label { padding: 0 6px; border-radius: 6px; background: #2a2150; color: #d9c8ff; font-family: ui-monospace, Consolas, monospace; font-size: 11px; }
 .message-surface { color: #f2f0f9; font-size: 15px; padding: 6px 0; min-width: 0; }
 .from-user { flex-direction: row-reverse; }
 .from-user .message-main { flex: 0 1 auto; max-width: 80%; }

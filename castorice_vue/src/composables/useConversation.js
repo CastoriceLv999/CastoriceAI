@@ -1,7 +1,7 @@
 import { ref, watch, onScopeDispose } from 'vue'
 import { checkedResponse, readEvents } from '../utils/stream.js'
 import { readConversation, writeConversation, replayConversation, requestFiles, validMessages } from '../utils/conversation.js'
-import { applyAgentEvent, applyStepTask, newAgentReply, toolsFor, videoStepsToCheck } from '../utils/agentEvents.js'
+import { applyAgentEvent, applyStepTask, choiceAvailable, newAgentReply, parseSlashCommand, toolsFor, videoStepsToCheck } from '../utils/agentEvents.js'
 
 // After asking the backend to stop a turn, wait this long for its last events before dropping the connection.
 const CANCEL_GRACE_MS = 5000
@@ -96,6 +96,25 @@ export function useConversation({ storageKey, agent = false, settings, storage, 
     if (reply.status === 'failed') throw new Error(reply.agentError?.message || '回复失败')
   }
 
+  // On the Agent page "/search …", "/image …", "/video …" or "/code …" chooses the tool for that message. Returns
+  // the fields for the message ({} without a command), or null after saying why the command cannot be used.
+  function commandFields(text, options) {
+    const command = agent ? parseSlashCommand(text) : null
+    if (!command) return {}
+    const english = options.language === 'en-US'
+    if (!command.text) notice.value = english ? `Write what you need after /${command.command}.` : `请在 /${command.command} 后写出你的需求。`
+    else if (!choiceAvailable(command.choice, options.localAgent)) {
+      notice.value = english ? `/${command.command} needs a DashScope model for the Agent; switch the model above.` : `/${command.command} 需要 Agent 使用百炼模型，请在上方切换模型。`
+    } else return { content: command.text, agentTool: command.choice, command: command.command }
+    return null
+  }
+
+  // Puts back a message that was not sent. The composer clears its text after the send handler returns.
+  async function keepDraft(text) {
+    await null
+    if (!draft.value) draft.value = text
+  }
+
   async function generate(text, replay) {
     if (isBusy.value || !text.trim()) return
     const options = settings()
@@ -103,8 +122,11 @@ export function useConversation({ storageKey, agent = false, settings, storage, 
       backup.value = JSON.parse(JSON.stringify(messages.value))
       messages.value = replay.messages
     } else {
+      const fields = commandFields(text, options)
+      if (!fields) return keepDraft(text)
       backup.value = null
-      messages.value.push({ id: crypto.randomUUID(), createdAt: Date.now(), role: 'user', content: text.trim(), files: attachments.value.map(file => ({ ...file })), agentTool: agent ? options.tool : undefined })
+      messages.value.push({ id: crypto.randomUUID(), createdAt: Date.now(), role: 'user', content: text.trim(), files: attachments.value.map(file => ({ ...file })),
+        agentTool: agent ? options.tool : undefined, ...fields })
       draft.value = ''
     }
     const consumed = attachments.value.map(file => file.file_id)
@@ -173,7 +195,15 @@ export function useConversation({ storageKey, agent = false, settings, storage, 
     return false
   }
   function send(text) {
-    if (agent && isBusy.value) return text.trim() ? steer(text.trim()) : undefined
+    if (agent && isBusy.value) {
+      if (!text.trim()) return
+      // A running turn keeps its tools, so a command waits for the next message.
+      if (parseSlashCommand(text)) {
+        notice.value = settings?.()?.language === 'en-US' ? 'A command starts a new message: send it when this reply ends.' : '命令只能用于新消息，请在本次回复结束后发送。'
+        return keepDraft(text)
+      }
+      return steer(text.trim())
+    }
     return generate(text)
   }
   // `scope` is one of the approval's `choices`. Returns the backend's decision ('once', 'session',
@@ -199,7 +229,18 @@ export function useConversation({ storageKey, agent = false, settings, storage, 
       if (approval.state === 'sending') { approval.state = 'pending'; approval.error = error.message }
     }
   }
-  function editMessage({ index, text, files }) { if (!isBusy.value) return generate(text, replayConversation(messages.value, index, text, files)) }
+  function editMessage({ index, text, files }) {
+    if (isBusy.value) return
+    const options = settings()
+    const fields = commandFields(text, options)
+    if (!fields) return
+    const replay = replayConversation(messages.value, index, fields.content ?? text, files)
+    const user = replay.messages.at(-1)
+    // Without a command the edited message uses the tool chosen on the page again.
+    if (agent && !fields.command && user.command) Object.assign(user, { agentTool: options.tool, command: undefined })
+    Object.assign(user, fields)
+    return generate(user.content, replay)
+  }
   function regenerate(index) {
     if (isBusy.value) return
     const replay = replayConversation(messages.value, index)

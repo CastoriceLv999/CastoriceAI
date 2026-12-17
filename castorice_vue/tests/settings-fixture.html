@@ -17,7 +17,7 @@ globalThis.fetch = async (url, init = {}) => {
   if (url === '/api/generate/video') return Response.json({ task_id: 'simulated-only', success: true })
   if (url === '/api/tasks/simulated-only') return Response.json({ status: 'SUCCEEDED', result: { videos: ['/media/Castorice.mp4'] } })
   if (url === '/api/chat') return Response.json({ content: '参数验证通过', reasoning: '' })
-  if (url === '/api/chat/stream' || url === '/api/agent/stream') return new Response('data: {"content":"参数验证通过"}\n\ndata: [DONE]\n\n', { headers: { 'Content-Type': 'text/event-stream' } })
+  if (url === '/api/chat/stream') return new Response('data: {"content":"参数验证通过"}\n\ndata: [DONE]\n\n', { headers: { 'Content-Type': 'text/event-stream' } })
   throw new Error('Unexpected API blocked by settings fixture')
 }
 createApp(App).mount('#app')

@@ -12,7 +12,6 @@ from fastapi.testclient import TestClient
 import isolated_data  # Before main: the tests get a data folder of their own.
 import main
 from configuration import Configuration
-from agent_tools import build_request, agent_events
 
 
 class TestDataFolder(unittest.TestCase):
@@ -75,33 +74,11 @@ class Regressions(unittest.TestCase):
             response = TestClient(main.app).post('/api/chat', json={'messages': [{'role': 'user', 'content': 'Hi'}], 'files': ['missing']})
             self.assertEqual(response.status_code, 404)
 
-    def test_auto_tools_and_base64_images(self):
-        with tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parent) as folder:
-            image = Path(folder) / 'image.png'
-            image.write_bytes(b'image')
-            req = main.AgentRequest(messages=[{'role': 'user', 'content': 'find similar'}], files=['img'])
-            messages, tools = build_request(req, {'img': {'type': 'image', 'path': image}})
-            self.assertTrue(messages[-1]['content'][1]['image_url'].startswith('data:image/png;base64,'))
-            self.assertIn({'type': 'code_interpreter'}, tools)
-            self.assertIn({'type': 'image_search'}, tools)
-            self.assertIn({'type': 'web_extractor'}, tools)
-
-    def test_agent_failed_event_is_forwarded(self):
-        class Stream:
-            async def __aenter__(self): return self
-            async def __aexit__(self, *args): pass
-            def __aiter__(self): return self.events()
-            async def events(self):
-                yield SimpleNamespace(model_dump=lambda: {'type': 'response.failed', 'response': {'error': {'message': 'quota exhausted'}}})
-        class Client:
-            def __init__(self, **kwargs): self.responses = self
-            async def __aenter__(self): return self
-            async def __aexit__(self, *args): pass
-            async def create(self, **kwargs): return Stream()
-        async def collect():
-            return [x async for x in agent_events(main.AgentRequest(messages=[]), [], [], api_key='test', base_url='https://example.invalid', model='test')]
-        with patch('agent_tools.AsyncOpenAI', Client):
-            self.assertEqual(asyncio.run(collect()), [{'error': 'quota exhausted'}])
+    def test_the_old_agent_endpoints_are_gone(self):
+        """The Agent page uses /api/v1/agent; the old endpoints could still spend the API key."""
+        client = TestClient(main.app)
+        for path in ('/api/agent', '/api/agent/stream'):
+            self.assertEqual(client.post(path, json={'messages': [{'role': 'user', 'content': 'hi'}]}).status_code, 404, path)
 
     def test_video_arguments_without_network(self):
         with tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parent) as folder:

@@ -39,6 +39,24 @@ const TOOL_TITLES = {
 
 const MAX_SAVED_OUTPUT = 4000
 
+// Slash commands choose the tool for one message on the Agent page: "/search weather in Hangzhou tomorrow".
+export const SLASH_COMMANDS = Object.freeze({ search: 'search', image: 'image_gen', video: 'video_gen', code: 'code' })
+
+// "/search some text" -> { command: 'search', choice: 'search', text: 'some text' }; null when the text does not
+// start with a command (a path such as "/home/notes.txt" does not).
+export function parseSlashCommand(text) {
+  const match = /^\/([a-z]+)(?:\s+([\s\S]*))?$/i.exec(String(text ?? '').trim())
+  const command = match?.[1].toLowerCase()
+  if (!command || !Object.hasOwn(SLASH_COMMANDS, command)) return null
+  return { command, choice: SLASH_COMMANDS[command], text: (match[2] ?? '').trim() }
+}
+
+// While the first word is typed, the commands it could become: "/se" -> ['search'], "/" -> all of them.
+export function slashCommandHints(text) {
+  const match = /^\/([a-z]*)$/i.exec(String(text ?? ''))
+  return match ? Object.keys(SLASH_COMMANDS).filter(command => command.startsWith(match[1].toLowerCase())) : []
+}
+
 export function toolsFor(choice) {
   return Object.hasOwn(AGENT_TOOLS, choice) ? AGENT_TOOLS[choice] : null
 }

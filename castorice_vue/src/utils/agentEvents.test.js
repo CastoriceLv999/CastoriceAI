@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { AGENT_TOOLS, CLOUD_ONLY_CHOICES, applyAgentEvent, applyStepTask, choiceAvailable, formatCost, isLocalAgent, newAgentReply, toolsFor, toolTitle, videoStepsToCheck } from './agentEvents.js'
+import { AGENT_TOOLS, CLOUD_ONLY_CHOICES, SLASH_COMMANDS, applyAgentEvent, applyStepTask, choiceAvailable, formatCost, isLocalAgent, newAgentReply, parseSlashCommand, slashCommandHints, toolsFor, toolTitle, videoStepsToCheck } from './agentEvents.js'
 import { CHART_URI_PREFIX } from './chart.js'
 
 const apply = (reply, ...events) => { for (const event of events) applyAgentEvent(reply, event); return reply }
@@ -129,4 +129,17 @@ test('video steps without a result are checked until the backend reports one', (
   const never = step('v5', 'running')
   assert.equal(applyStepTask(reply, never, undefined), true)
   assert.deepEqual([never.status, never.settled], ['cancelled', true])
+})
+
+test('slash commands are read from the start of a message', () => {
+  assert.deepEqual(parseSlashCommand('/search weather in Hangzhou'), { command: 'search', choice: 'search', text: 'weather in Hangzhou' })
+  assert.deepEqual(parseSlashCommand(' /Image\na purple butterfly '), { command: 'image', choice: 'image_gen', text: 'a purple butterfly' })
+  assert.deepEqual(parseSlashCommand('/video'), { command: 'video', choice: 'video_gen', text: '' })
+  assert.equal(parseSlashCommand('/code 2 ** 10').choice, 'code')
+  for (const text of ['/home/notes.txt', '/searching for', 'please /search this', '/chart 1 2 3', '', undefined]) assert.equal(parseSlashCommand(text), null, text)
+  for (const choice of Object.values(SLASH_COMMANDS)) assert.ok(toolsFor(choice), choice)
+  assert.deepEqual(slashCommandHints('/'), ['search', 'image', 'video', 'code'])
+  assert.deepEqual(slashCommandHints('/S'), ['search'])
+  assert.deepEqual(slashCommandHints('/search '), [])
+  assert.deepEqual(slashCommandHints('search'), [])
 })

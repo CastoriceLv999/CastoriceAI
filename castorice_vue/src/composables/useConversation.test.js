@@ -143,6 +143,13 @@ test('agent approvals, steering and stopping use the turn endpoints', async () =
     await c.send('make it blue')
     assert.deepEqual(calls.at(-1), { url: '/api/v1/agent/msg_1/steer', body: { text: 'make it blue' } })
     assert.equal(c.messages.value.at(-1).content, 'make it blue')
+    // A running turn keeps its tools: a command is not steered in, and stays in the composer.
+    const sent = calls.length
+    await c.send('/image a moth')
+    assert.equal(calls.length, sent)
+    assert.equal(c.draft.value, '/image a moth')
+    assert.match(c.notice.value, /命令/)
+    c.draft.value = ''
     await c.stop()
     assert.equal(calls.at(-1).url, '/api/v1/agent/msg_1/cancel')
     assert.equal(c.isBusy.value, true)
@@ -252,5 +259,62 @@ test('stopping a pending request exits busy state and persists a stopped reply',
     assert.equal(c.isBusy.value, false)
     assert.equal(c.messages.value.at(-1).isStopped, true)
     assert.equal(JSON.parse(data.get('test')).streaming, null)
+  } finally { scope.stop() }
+})
+
+test('slash commands choose the tool for one agent message', async () => {
+  const requests = []
+  let local = false
+  const { scope, conversation: c } = setup({ agent: true, settings: () => ({ language: 'en-US', tool: 'documents', localAgent: local }),
+    fetchImpl: async (url, init) => {
+      requests.push(JSON.parse(init.body))
+      return new Response(sse([{ type: 'message.start', message_id: `msg_${requests.length}`, protocol: 1 }, { type: 'text.delta', text: 'ok' },
+        { type: 'message.end', message_id: `msg_${requests.length}`, status: 'completed' }]), { headers: { 'Content-Type': 'text/event-stream' } })
+    } })
+  try {
+    await c.send('/search  weather in Hangzhou')
+    assert.deepEqual(requests[0].tools, ['web_search'])
+    assert.equal(requests[0].messages.at(-1).content, 'weather in Hangzhou')
+    assert.equal(c.messages.value[0].agentTool, 'search')
+    assert.equal(c.messages.value[0].command, 'search')
+    // A path is not a command, and the page's tool applies again.
+    await c.send('/home/notes.txt summary')
+    assert.deepEqual(requests[1].tools, ['search_documents'])
+    assert.equal(requests[1].messages.at(-1).content, '/home/notes.txt summary')
+    assert.equal(c.messages.value[2].command, undefined)
+    // A command without a request, or one the local Agent model cannot use, is not sent and stays in the composer.
+    await c.send('/image')
+    assert.equal(requests.length, 2)
+    assert.equal(c.draft.value, '/image')
+    assert.match(c.notice.value, /after \/image/)
+    c.draft.value = ''
+    local = true
+    await c.send('/code 2 ** 10')
+    assert.equal(requests.length, 2)
+    assert.equal(c.draft.value, '/code 2 ** 10')
+    assert.match(c.notice.value, /DashScope/)
+    c.draft.value = ''
+    await c.send('/video butterflies over flowers')
+    assert.deepEqual(requests[2].tools, ['generate_video'])
+    assert.equal(c.notice.value, '')
+    // Editing can change the command; without one the page's tool applies again.
+    await c.editMessage({ index: 0, text: '/image a butterfly' })
+    assert.deepEqual(requests[3].tools, ['generate_image'])
+    assert.deepEqual([c.messages.value[0].content, c.messages.value[0].command], ['a butterfly', 'image'])
+    await c.editMessage({ index: 0, text: 'a moth' })
+    assert.deepEqual(requests[4].tools, ['search_documents'])
+    assert.deepEqual([c.messages.value[0].content, c.messages.value[0].command], ['a moth', undefined])
+    await c.editMessage({ index: 0, text: '/code print(1)' })
+    assert.equal(requests.length, 5)
+    assert.match(c.notice.value, /DashScope/)
+  } finally { scope.stop() }
+})
+
+test('the chat page sends slash commands as text', async () => {
+  const { scope, requests, conversation: c } = setup()
+  try {
+    await c.send('/search weather')
+    assert.equal(requests[0].messages.at(-1).content, '/search weather')
+    assert.equal(c.messages.value[0].command, undefined)
   } finally { scope.stop() }
 })
