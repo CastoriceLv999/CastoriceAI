@@ -5,7 +5,8 @@ without choosing any tools. Then she asks for a short video of the summary, appr
 the video. The app runs on a real uvicorn server, so the test reads the event stream as it arrives and
 answers the approval while the turn waits, as the Agent page does (TestClient would buffer the whole
 stream). The model is the fake DashScope server from test_dashscope_responses.py; document search and
-video generation are fake services, so no network or API quota is used.
+video generation are fake services, and the web tools' DashScope requests go to a fake transport, so no
+network or API quota is used.
 
 Each acceptance target in section 5 is checked where the API can show it. A video still rendering
 when the page closes, or when the backend restarts, reaches its turn later; the page then gets it from
@@ -14,6 +15,7 @@ GET /api/v1/agent/{message_id}/tasks.
 import base64
 import contextlib
 import json
+import re
 import socket
 import tempfile
 import threading
@@ -31,6 +33,7 @@ from agent.charts import CHART_TOOL, CHART_URI_PREFIX
 from agent.events import EVENT_ADAPTER
 from agent.local_tools import Passage, VideoTask, VideoTasks, local_tools
 from agent.tools import BUILTIN_TOOLS, ToolRegistry
+from agent.web_search import hybrid_web_extract, hybrid_web_search
 from identity import AGENT_INSTRUCTIONS
 from providers.dashscope_responses import DEFAULT_BASE_URL
 from storage import AgentLog, Database
@@ -41,11 +44,16 @@ QUESTION = 'Compare what these reports say about solid-state battery shipments w
 PASSAGES = (Passage('doc1', 'report-2025.pdf', 'Solid-state battery shipments reached 12 GWh in 2025.', 0.91, page=4),
             Passage('doc2', 'report-2026.pdf', 'Shipments are forecast to reach 20 GWh in 2026.', 0.87, page=7))
 NEWS = ('https://news.example/battery-shipments', 'https://energy.example/solid-state-2026')
+NEWS_TITLES = ('Battery shipments', 'Solid-state 2026')
+DIGEST = 'Both sources expect about 24 GWh of solid-state battery shipments in 2026[1][2].'
+PAGES = {NEWS[0]: '# Battery shipments\n\nAbout 24 GWh of solid-state battery shipments are expected in 2026.',
+         NEWS[1]: '# Solid-state 2026\n\nAnalysts put 2026 shipments of solid-state batteries at 24 GWh.'}
 CHART = {'chart_type': 'bar', 'title': 'Solid-state battery shipments', 'unit': 'GWh',
          'categories': ['2025', '2026 forecast', '2026 news'], 'series': [{'name': 'Shipments', 'values': [12, 20, 24]}],
          'caption': 'report-2025.pdf p. 4, report-2026.pdf p. 7, news.example'}
-REPORT = ('The 2025 report puts shipments at 12 GWh [1]; the 2026 report forecasts 20 GWh [2], 67% more. '
-          'Recent news expects 24 GWh for 2026 [3][4], twice the 2025 level. The chart compares the three figures.')
+# The model cites with the ids the tools gave each source: c1 and c2 the passages, c3 and c4 the news.
+REPORT = ('The 2025 report puts shipments at 12 GWh [c1]; the 2026 report forecasts 20 GWh [c2], 67% more. '
+          'Recent news expects 24 GWh for 2026 [c3][c4], twice the 2025 level. The chart compares the three figures.')
 VIDEO_REQUEST = 'Please turn the summary into a short video.'
 VIDEO_PROMPT = 'A short, neutral summary: solid-state battery shipments, 12 GWh in 2025 and 20 to 24 GWh expected in 2026.'
 VIDEO_URI = '/uploads/video_1.mp4'
@@ -66,18 +74,15 @@ def builtin(item_id, kind, started, finished):
 
 
 def report_replies():
-    """What the model sends in the report turn: one function call, then the built-in tools and the chart, then the report."""
-    search = {'action': {'type': 'search', 'queries': ['solid-state battery shipments 2026']}}
+    """What the model sends in the report turn: a call for each search, then the built-in code tool and the
+    chart, then the report."""
     return (call('call_docs', {'query': 'solid-state battery shipments'}, name='search_documents'),
-            reply(*builtin('ws_1', 'web_search_call', search,
-                           {'action': {**search['action'], 'sources': [{'type': 'url', 'url': url} for url in NEWS]}}),
-                  *builtin('we_1', 'web_extractor_call', {'urls': list(NEWS), 'goal': 'Shipment figures for 2026'},
-                           {'output': 'Both pages expect about 24 GWh of solid-state battery shipments in 2026.'}),
-                  *builtin('ci_1', 'code_interpreter_call', {'code': ''},
+            call('call_web', {'query': 'solid-state battery shipments 2026'}, name='web_search'),
+            call('call_pages', {'urls': list(NEWS), 'question': 'Shipment figures for 2026'}, name='web_extract'),
+            reply(*builtin('ci_1', 'code_interpreter_call', {'code': ''},
                            {'code': 'print(round((20 - 12) / 12 * 100), round((24 - 12) / 12 * 100))',
                             'outputs': [{'type': 'logs', 'logs': '67 100\n'}]}),
-                  *function_call('call_chart', 'create_chart', CHART),
-                  response_id='resp_2', tool_usage={'web_search': {'num_requests': 1}}),
+                  *function_call('call_chart', 'create_chart', CHART), response_id='resp_2'),
             reply(*text_events('msg_3', REPORT[:60], REPORT[60:]), response_id='resp_3'))
 
 
@@ -118,6 +123,30 @@ class HeroServices:
         return VideoTask(task_id, status, uri=VIDEO_URI if status == 'SUCCEEDED' else None)
 
 
+class WebService:
+    """DashScope's side of the web tools: the multimodal generation API searches, the Responses API reads pages."""
+
+    def __init__(self):
+        self.requests = []
+
+    def __call__(self, request):
+        body = json.loads(request.content)
+        self.requests.append((request.url.path, body))
+        usage = {'input_tokens': 2000, 'output_tokens': 200, 'total_tokens': 2200}
+        if request.url.path.endswith('/responses'):
+            read = [{'id': f'we_{number}', 'type': 'web_extractor_call', 'status': 'completed', 'goal': '', 'urls': [url],
+                     'output': PAGES[url]} for number, url in enumerate(NEWS, 1)]
+            notes = {'id': 'msg_web', 'type': 'message', 'role': 'assistant', 'status': 'completed',
+                     'content': [{'type': 'output_text', 'text': 'Both pages expect about 24 GWh in 2026.', 'annotations': []}]}
+            return httpx.Response(200, json={'id': 'resp_web', 'status': 'completed', 'output': [*read, notes], 'usage': usage,
+                                             'tool_usage': {'web_extractor': {'num_requests': 2}}})
+        results = [{'index': number, 'title': title, 'url': url, 'site_name': ''}
+                   for number, (url, title) in enumerate(zip(NEWS, NEWS_TITLES), 1)]
+        return httpx.Response(200, json={'request_id': 'req_web', 'usage': {**usage, 'plugins': {'search': {'count': 1, 'strategy': 'turbo'}}},
+                                         'output': {'choices': [{'finish_reason': 'stop', 'message': {'role': 'assistant', 'content': [{'text': DIGEST}]}}],
+                                                    'search_info': {'search_results': results}}})
+
+
 class LiveServer:
     """The app on a uvicorn server in a thread."""
 
@@ -156,15 +185,20 @@ class HeroScenarioTests(unittest.TestCase):
             (root / passage.filename).write_bytes(b'%PDF-1.7\n')
             self.file_store[passage.file_id] = {'filename': passage.filename, 'type': 'text', 'path': root / passage.filename}
         self.fake = FakeDashScope()
+        self.web = WebService()
 
     @contextlib.contextmanager
     def backend(self, services):
         """One run of the backend, wired as in main.py, with its own connection to the database."""
         database = Database(self.database_path)
         log = AgentLog(database)
-        registry = ToolRegistry([*BUILTIN_TOOLS, *local_tools(services, tasks=log, poll_seconds=0.01), CHART_TOOL])
         runtime = lambda module: {'provider': 'dashscope', 'api_key': 'offline-test-key', 'model': 'qwen4-35b-a3b',
                                   'base_url': DEFAULT_BASE_URL}
+        transport = httpx.MockTransport(self.web)
+        web_tools = (hybrid_web_search(lambda: runtime('web_search'), transport=transport),
+                     hybrid_web_extract(lambda: runtime('web_search'), transport=transport))
+        cloud_tools = [tool for tool in BUILTIN_TOOLS if tool.name not in ('web_search', 'web_extract')]
+        registry = ToolRegistry([*web_tools, *cloud_tools, *local_tools(services, tasks=log, poll_seconds=0.01), CHART_TOOL])
         app = FastAPI()
         app.include_router(agent_router(runtime, self.file_store, instructions=AGENT_INSTRUCTIONS, registry=registry, log=log,
                                         budget=lambda: {'turn_cost_cap': 10.0, 'daily_cost_cap': 50.0},
@@ -218,20 +252,31 @@ class HeroScenarioTests(unittest.TestCase):
             report_model = self.fake = FakeDashScope(*report_replies())
             report = self.turn(client, [user(QUESTION)], files=['doc1', 'doc2'])  # No tools chosen.
             conversation_id = report[0].conversation_id
-            self.fake = FakeDashScope(*video_replies())
+            video_model = self.fake = FakeDashScope(*video_replies())
             video = self.turn(client, [user(QUESTION), {'role': 'assistant', 'content': REPORT}, user(VIDEO_REQUEST)],
                               conversation_id=conversation_id, approve=approve)
             stored = client.get(f'/api/v1/conversations/{conversation_id}').json()
             task = log.task('task-1')
             page_view = client.get(f'/api/v1/agent/{video[0].message_id}/tasks').json()['tasks']
 
-        # No manual tool selection: the model was offered every tool the scenario needs.
-        offered = {tool.get('name') or tool['type'] for tool in report_model.requests[0]['body']['tools']}
-        needed = {'search_documents', 'web_search', 'web_extractor', 'code_interpreter', 'create_chart', 'generate_video'}
+        # No manual tool selection: the model was offered every tool the scenario needs. It searches the web
+        # with the function tools, not DashScope's built-in ones.
+        offered_tools = report_model.requests[0]['body']['tools']
+        offered = {tool.get('name') or tool['type'] for tool in offered_tools}
+        needed = {'search_documents', 'web_search', 'web_extract', 'code_interpreter', 'create_chart', 'generate_video'}
         self.assertEqual(needed - offered, set())
+        self.assertEqual({'web_search', 'web_extractor'} & {tool['type'] for tool in offered_tools}, set())
         self.assertIn('report-2026.pdf (文档, file_id: doc2)', report_model.requests[0]['body']['instructions'])
         self.assertIn('12 GWh in 2025', outputs(report_model.requests[1])[0]['output'])
         self.assertEqual(services.calls[0], ('search', 'solid-state battery shipments', ['doc1', 'doc2']))
+        self.assertEqual([path for path, _ in self.web.requests],
+                         ['/api/v1/services/aigc/multimodal-generation/generation', '/compatible-mode/v1/responses'])
+
+        # What the searches found stays in the conversation: the request that writes the report still has
+        # the search digest and the text of the pages, with their citation ids.
+        last = {item['call_id']: item['output'] for item in outputs(report_model.requests[4])}
+        self.assertIn('24 GWh of solid-state battery shipments in 2026[c3][c4]', last['call_web'])
+        self.assertIn('Analysts put 2026 shipments', last['call_pages'])
 
         # The step timeline, as it happened; every step shows its input and its output.
         starts, ends = of(report, 'step.start'), of(report, 'step.end')
@@ -244,12 +289,18 @@ class HeroScenarioTests(unittest.TestCase):
 
         # Each citation opens a PDF page and passage, or a web source; the pages read are the ones found.
         citations = of(report, 'citation')
-        self.assertEqual([(item.source_type, item.file_id, item.title, item.page, item.quote) for item in citations[:2]],
-                         [('document', passage.file_id, passage.filename, passage.page, passage.text) for passage in PASSAGES])
-        self.assertEqual([(item.source_type, item.url) for item in citations[2:]], [('web', url) for url in NEWS])
+        self.assertEqual([(item.id, item.source_type, item.file_id, item.title, item.page, item.quote, item.url)
+                          for item in citations[:2]],
+                         [(f'c{number}', 'document', passage.file_id, passage.filename, passage.page, passage.text,
+                           f'/uploads/{passage.filename}') for number, passage in enumerate(PASSAGES, 1)])
+        self.assertEqual([(item.id, item.source_type, item.url, item.title) for item in citations[2:]],
+                         [('c3', 'web', NEWS[0], NEWS_TITLES[0]), ('c4', 'web', NEWS[1], NEWS_TITLES[1])])
         self.assertEqual(ends[0].citations, ['c1', 'c2'])
         self.assertEqual(ends[1].citations, ['c3', 'c4'])
         self.assertEqual(ends[2].citations, ['c3', 'c4'])
+        # The report cites inside its text, and every id it uses is a source the page can open.
+        text = ''.join(event.text for event in of(report, 'text.delta'))
+        self.assertEqual(sorted(set(re.findall(r'\[(c\d+)\]', text))), [item.id for item in citations])
 
         # The chart appears as a card that holds its own data.
         charts = of(report, 'artifact')
@@ -259,6 +310,11 @@ class HeroScenarioTests(unittest.TestCase):
         self.assertEqual(ends[4].artifacts, [charts[0].artifact_id])
         self.assertEqual(''.join(event.text for event in of(report, 'text.delta')), REPORT)
         self.assertEqual(report[-1].status, 'completed')
+
+        # The next turn gets the report without its ids, which named the sources of the report turn.
+        history = json.dumps(video_model.requests[0]['body']['input'])
+        self.assertIn('puts shipments at 12 GWh; the 2026 report forecasts 20 GWh, 67% more.', history)
+        self.assertNotIn('[c1]', history)
 
         # The paid action waits for the approval, which shows the estimated cost.
         self.assertEqual(video[0].conversation_id, conversation_id)
@@ -283,7 +339,7 @@ class HeroScenarioTests(unittest.TestCase):
         for step in stored_report['steps'] + stored_video['steps']:
             self.assertEqual(step['status'], 'completed', step['tool'])
             self.assertTrue(step['input'] and step['output'], f"{step['tool']} was stored without its input or output")
-        self.assertEqual([(item['source_type'], item['url'] or item['file_id']) for item in stored_report['citations']],
+        self.assertEqual([(item['source_type'], item['file_id'] or item['url']) for item in stored_report['citations']],
                          [('document', 'doc1'), ('document', 'doc2'), ('web', NEWS[0]), ('web', NEWS[1])])
         self.assertEqual([item['kind'] for item in stored_report['artifacts']], ['chart'])
         self.assertEqual([(item['kind'], item['uri']) for item in stored_video['artifacts']], [('video', VIDEO_URI)])

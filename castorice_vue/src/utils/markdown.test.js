@@ -28,3 +28,25 @@ test('highlighting escapes HTML, highlights known languages and handles unknown 
 test('source HTML is escaped', () => {
   assert.ok(!renderMarkdown('<img src=x onerror=alert(1)>').includes('<img'))
 })
+
+test('citation ids become numbered chips outside code', async () => {
+  const { citationLabels } = await import('./citations.js')
+  const citations = citationLabels([
+    { id: 'c2', sourceType: 'web', title: 'News "today"', url: 'https://news.example/a' },
+    { id: 'c1', sourceType: 'document', title: 'report.pdf', url: '/uploads/abc.pdf', page: 4, quote: 'Revenue' },
+  ])
+  const html = renderMarkdown('Revenue grew [c1], news agrees [c2][c9]. `[c1]`\n\n```\n[c2]\n```', { citations })
+  assert.ok(html.includes('<button type="button" class="citation-chip" data-citation="c1" title="report.pdf · 第 4 页" aria-label="2: report.pdf · 第 4 页">2</button>'))
+  assert.ok(html.includes('<a class="citation-chip" href="https://news.example/a" target="_blank" rel="noopener noreferrer" title="News &quot;today&quot;" aria-label="1: News &quot;today&quot;">1</a>'))
+  assert.ok(!html.includes('[c9]'))  // An id without a source is dropped.
+  assert.ok(html.includes('<code>[c1]</code>'))
+  assert.ok(html.includes('[c2]\n</code></pre>'))
+  // Without citations, the text stays as written.
+  assert.ok(renderMarkdown('See [c1].').includes('See [c1].'))
+  // Small models also write an id with spaces, or as a link whose text stays.
+  const loose = renderMarkdown('Minutes[ c1 ]. Source: [minutes.md](c1), [site](c2).', { citations })
+  assert.equal(loose.match(/data-citation="c1"/g)?.length, 2)
+  assert.ok(loose.includes('Source: minutes.md<button'))
+  assert.ok(loose.includes('site<a class="citation-chip" href="https://news.example/a"'))
+  assert.ok(!loose.includes('href="c1"') && !loose.includes('href="c2"') && !loose.includes('[ c1 ]'))
+})

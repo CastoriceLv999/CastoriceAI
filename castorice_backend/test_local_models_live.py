@@ -38,7 +38,7 @@ from PIL import Image, ImageDraw, ImageFont
 from pydantic import BaseModel, Field
 
 from agent.api import agent_router, ollama_capabilities
-from agent.engine import Turn, build_model
+from agent.engine import Turn, build_model, citation_ids
 from agent.charts import CHART_TOOL
 from agent.events import EVENT_ADAPTER
 from agent.files import file_tools
@@ -64,6 +64,7 @@ QUESTION = '公司北区（North）和南区（South）2026 年的销售额各�
 SALES = {'north': 120.0, 'south': 95.0}
 MINUTES = '# 十二月例会纪要\n\n- 2027 年预算已通过。\n- 下次例会：2027-01-15（周五）下午三点，三楼会议室。\n'
 FOLDER_QUESTION = '我授权给你的文件夹里有一份会议纪要。下次例会是哪一天？只回答日期。'
+CITE_QUESTION = '根据我授权的文件夹里的会议纪要，下次例会是哪一天、在哪里开？'
 SECRET = 'not-for-the-model'
 SIGN = ('CASTORICE', '2026')
 SIGN_QUESTION = '图片里写了哪个英文单词和哪个数字？只回答这两项。'
@@ -198,6 +199,25 @@ class LocalModelTests(unittest.TestCase):
                                     'The minutes should be read.')
                     self.assertRegex(answer, r'2027\s*[-年./]\s*0?1\s*[-月./]\s*15|1\s*月\s*15')
                     self.assertFalse(any(SECRET in event.model_dump_json() for event in events), 'The .env file was read.')
+
+    def test_agent_cites_the_file_it_read(self):
+        folder = self.root / '资料'
+        folder.mkdir()
+        (folder / '十二月例会纪要.md').write_text(MINUTES, encoding='utf-8')
+        for model in AGENT_MODELS:
+            for thinking, attempt in [(thinking, attempt) for thinking in (False, True) for attempt in range(REPEAT)]:
+                with self.subTest(model=model, thinking=thinking, attempt=attempt):
+                    with self.client(model, folders=[str(folder)]) as client:
+                        events, seconds = self.turn(client, CITE_QUESTION, thinking=thinking)
+                    answer = self.assert_completed(events)
+                    emitted = [event.id for event in events if event.type == 'citation']
+                    cited = citation_ids(answer)
+                    _say(f'{model} thinking={thinking}: {seconds:.1f} s, citations {emitted}, cited {cited}')
+                    _say(f'    answer: {answer.strip()[:160]!r}')
+                    self.assertRegex(answer, r'2027\s*[-年./]\s*0?1\s*[-月./]\s*15|1\s*月\s*15')
+                    self.assertTrue(emitted, 'Reading the file should make it a source.')
+                    self.assertTrue(cited, 'The answer should cite the file it read.')
+                    self.assertLessEqual(set(cited), set(emitted), 'The answer cited an id no tool gave.')
 
     def test_agent_asks_before_reading_outside_the_granted_folder(self):
         directory = tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parent)

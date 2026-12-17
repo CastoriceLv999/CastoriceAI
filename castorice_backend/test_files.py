@@ -57,12 +57,17 @@ class Context:
         self.lang, self.call_id, self.message_id, self.attachments = lang, 'call_1', 'msg_1', []
         self.turn_state, self.session_state = turn_state, session_state
         self.answers, self.asked, self.offered = answers, asked, offered
+        self.cited = []
 
     async def progress(self, progress=None, detail=''):
         pass
 
     def charge(self, amount):
         pass
+
+    def cite(self, source):
+        self.cited.append(source)
+        return f'c{len(self.cited)}'
 
     async def approve(self, summary, *, choices=(), always=None):
         self.asked.append(summary)
@@ -212,6 +217,7 @@ class FileToolTests(unittest.IsolatedAsyncioTestCase):
     async def test_reads_text_in_common_encodings(self):
         notes = await self.run_tool('read_file', path=str(self.granted / 'notes.txt'))
         self.assertEqual((notes['text'], notes['characters'], notes['next_start']), ('第一行\n第二行\n', 8, None))
+        self.assertEqual(notes['cite'], 'c1')  # The file is a source the answer can cite.
         self.assertEqual((await self.run_tool('read_file', path=str(self.granted / 'old.txt')))['text'], '旧文件，GB18030 编码')
         self.assertEqual((await self.run_tool('read_file', path=str(self.granted / 'wide.txt')))['text'], 'UTF-16 文本')
         relative = await self.run_tool('read_file', path='sub/report.md')
@@ -450,9 +456,14 @@ class FileToolTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([event.summary for event in of(events, 'step.end')],
                          ['列出 6 项', '已读取 notes.txt（8 字）', '已读取 notes.txt（8 字）'])
         citations = of(events, 'citation')  # Two reads of one file are one source.
-        self.assertEqual([(item.source_type, item.title, item.quote) for item in citations], [('document', 'notes.txt', notes)])
-        self.assertEqual(json.loads(outputs(fake.requests[2])[-1]['output'])['text'], '第一行\n第二行\n')
+        self.assertEqual([(item.id, item.source_type, item.title, item.quote) for item in citations],
+                         [('c1', 'document', 'notes.txt', notes)])
+        self.assertEqual([event.citations for event in of(events, 'step.end')], [[], ['c1'], ['c1']])
+        read = json.loads(outputs(fake.requests[2])[-1]['output'])
+        self.assertEqual((read['text'], read['cite']), ('第一行\n第二行\n', 'c1'))
+        self.assertEqual(read['citation'], '回答中用到本结果内容的句子，在句末写上 [c1]。')
         self.assertIn(f'- {self.granted}', fake.requests[0]['body']['instructions'])
+        self.assertIn('[c1][c3]', fake.requests[0]['body']['instructions'])
         self.assertEqual(of(events, 'approval.required'), [])
         self.assertEqual(events[-1].status, 'completed')
 

@@ -19,8 +19,9 @@ export const AGENT_TOOLS = Object.freeze({
 })
 
 // Choices whose tools run on DashScope's servers, inside a DashScope model's response. An Agent on a
-// local (Ollama) model cannot use them; its web search goes through DashScope instead.
-export const CLOUD_ONLY_CHOICES = Object.freeze(['web_extract', 'code', 'search_image', 'image_search'])
+// local (Ollama) model cannot use them. Web search and page reading work with every Agent model: they
+// send the work to the DashScope model chosen as "联网搜索" in the settings.
+export const CLOUD_ONLY_CHOICES = Object.freeze(['code', 'search_image', 'image_search'])
 
 export const AGENT_TOOL_CHOICES = Object.freeze([
   ['auto', '智能选择', 'Auto'], ['search', '联网搜索', 'Web search'], ['web_extract', '网页读取', 'Read web pages'],

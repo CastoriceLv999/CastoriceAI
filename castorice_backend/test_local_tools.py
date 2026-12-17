@@ -26,7 +26,7 @@ from storage import AgentLog, Database
 from test_agent_engine import answer, call, collect, kinds, of, outputs, parse_sse
 from test_dashscope_responses import FakeDashScope
 
-DOCUMENT = Attachment('doc1', 'report.pdf', 'document')
+DOCUMENT = Attachment('doc1', 'report.pdf', 'document', url='/uploads/doc1.pdf')
 IMAGE = Attachment('img1', 'scan.png', 'image')
 FREE = ModelPrice(Decimal(0), Decimal(0))
 """Model tokens cost nothing, so a turn's cost is what its tools cost."""
@@ -90,8 +90,9 @@ class DocumentAndOcrTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(kinds(events), ['message.start', 'step.start', 'citation', 'step.end', 'text.delta', 'usage', 'message.end'])
         self.assertEqual(events[1].label, '正在检索文档')
         citation = events[2]
-        self.assertEqual((citation.source_type, citation.title, citation.file_id, citation.page),
-                         ('document', 'report.pdf', 'doc1', 3))
+        # The citation opens the file at the passage's page, where the page highlights its words.
+        self.assertEqual((citation.id, citation.source_type, citation.title, citation.file_id, citation.page, citation.url),
+                         ('c1', 'document', 'report.pdf', 'doc1', 3, '/uploads/doc1.pdf'))
         self.assertEqual(citation.quote, 'Revenue grew 12% in 2026. Costs fell.')
         self.assertEqual((events[3].summary, events[3].citations), ('找到 1 段相关内容', ['c1']))
         self.assertEqual(services.calls, [('search', 'revenue', ['doc1'], 5)])
@@ -99,7 +100,13 @@ class DocumentAndOcrTests(unittest.IsolatedAsyncioTestCase):
         first = fake.requests[0]['body']
         self.assertIn('Be brief.', first['instructions'])
         self.assertIn('report.pdf (文档, file_id: doc1)', first['instructions'])
-        self.assertIn('Revenue grew 12%', outputs(fake.requests[1])[0]['output'])
+        self.assertIn('[c1][c3]', first['instructions'])  # How to cite.
+        returned = json.loads(outputs(fake.requests[1])[0]['output'])
+        self.assertEqual(returned['citation'], '回答中用到本结果内容的句子，在句末写上 [c1]。')  # Next to the ids.
+        passage = returned['results'][0]
+        self.assertEqual((passage['cite'], passage['page'], passage['file']), ('c1', 3, 'report.pdf'))
+        self.assertIsInstance(events[3].output, list)  # The step shows the passages as the tool returned them.
+        self.assertIn('Revenue grew 12%', passage['text'])
 
     async def test_ocr_reads_the_attached_image(self):
         services = FakeServices()
@@ -424,7 +431,7 @@ class StoredTurnApiTests(unittest.TestCase):
         step = reply['steps'][0]
         self.assertEqual((step['id'], step['tool'], step['status'], step['citations']), ('call_1', 'search_documents', 'completed', ['c1']))
         self.assertEqual(step['input'], {'query': 'revenue'})
-        self.assertEqual(reply['citations'][0]['file_id'], 'doc1')
+        self.assertEqual((reply['citations'][0]['file_id'], reply['citations'][0]['url']), ('doc1', '/uploads/report.txt'))
         self.assertEqual(stored['messages'][3]['content'], 'Still 12%.')
         self.assertIn('report.txt (文档, file_id: doc1)', fake.requests[0]['body']['instructions'])
 

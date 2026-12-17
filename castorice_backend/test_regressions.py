@@ -235,5 +235,57 @@ class DailyCosts(unittest.TestCase):
         self.assertEqual(len(self.costs()), 1)
 
 
+def pdf_with_pages(*lines):
+    """A minimal PDF with one line of text on each page; an empty line makes a page without text."""
+    kids = ' '.join(f'{4 + 2 * index} 0 R' for index in range(len(lines)))
+    objects = ['<< /Type /Catalog /Pages 2 0 R >>', f'<< /Type /Pages /Kids [{kids}] /Count {len(lines)} >>',
+               '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>']
+    for index, line in enumerate(lines):
+        stream = f'BT /F1 12 Tf 72 720 Td ({line}) Tj ET'
+        objects.append(f'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> '
+                       f'/Contents {5 + 2 * index} 0 R >>')
+        objects.append(f'<< /Length {len(stream)} >>\nstream\n{stream}\nendstream')
+    pdf, offsets = b'%PDF-1.4\n', []
+    for number, body in enumerate(objects, 1):
+        offsets.append(len(pdf))
+        pdf += f'{number} 0 obj\n{body}\nendobj\n'.encode('latin-1')
+    table = len(pdf)
+    pdf += f'xref\n0 {len(objects) + 1}\n0000000000 65535 f \n'.encode() + ''.join(f'{offset:010d} 00000 n \n' for offset in offsets).encode()
+    return pdf + f'trailer\n<< /Size {len(objects) + 1} /Root 1 0 R >>\nstartxref\n{table}\n%%EOF\n'.encode()
+
+
+class DocumentPages(unittest.TestCase):
+    """A PDF is searched page by page, so each passage knows its page and a citation can open it."""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        for name, value in (('configuration', Configuration(self.root)), ('rag_cache', OrderedDict())):
+            patcher = patch.object(main, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        environment = patch.dict(os.environ, {'DASHSCOPE_API_KEY': 'offline-test-key'})
+        environment.start()
+        self.addCleanup(environment.stop)
+
+    def test_pdf_passages_know_their_page(self):
+        path = self.root / 'report.pdf'
+        path.write_bytes(pdf_with_pages('Revenue grew by 12 percent in 2026.', '', 'Costs fell by a third.'))
+        self.assertEqual(main.extract_pdf_pages(path), [(1, 'Revenue grew by 12 percent in 2026.'), (3, 'Costs fell by a third.')])
+        self.assertEqual(main.extract_document_text(path, '.PDF'), 'Revenue grew by 12 percent in 2026.\nCosts fell by a third.\n')
+        files = {'doc1': {'filename': 'report.pdf', 'type': 'text', 'path': path}}
+        with patch.object(main.TextEmbedding, 'call', side_effect=embeddings), patch.object(main, 'file_store', files):
+            passages = asyncio.run(main.agent_services.search_documents('costs', ['doc1'], 5, lambda amount: None))
+        self.assertEqual(sorted((item.page, item.text) for item in passages),
+                         [(1, 'Revenue grew by 12 percent in 2026.'), (3, 'Costs fell by a third.')])
+
+    def test_a_pdf_that_cannot_be_read_has_no_pages(self):
+        path = self.root / 'broken.pdf'
+        path.write_bytes(b'not a pdf')
+        self.assertEqual(main.extract_pdf_pages(path), [])
+        self.assertEqual(main.extract_document_text(path, '.pdf'), '')
+
+
 if __name__ == '__main__':
     unittest.main()

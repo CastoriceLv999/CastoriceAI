@@ -91,7 +91,7 @@ test('a local Agent model cannot use the tools that run on DashScope', () => {
   assert.equal(isLocalAgent(config), true)
   assert.equal(isLocalAgent({ ...config, modules: { agent: { connection: 'bailian', model: 'qwen4-35b-a3b' } } }), false)
   assert.equal(isLocalAgent(null), false)
-  for (const choice of ['auto', 'search', 'chart', 'documents', 'image_gen', 'video_gen']) assert.equal(choiceAvailable(choice, true), true, choice)
+  for (const choice of ['auto', 'search', 'web_extract', 'chart', 'documents', 'image_gen', 'video_gen']) assert.equal(choiceAvailable(choice, true), true, choice)
   for (const choice of CLOUD_ONLY_CHOICES) {
     assert.ok(Object.hasOwn(AGENT_TOOLS, choice), choice)
     assert.equal(choiceAvailable(choice, true), false, choice)

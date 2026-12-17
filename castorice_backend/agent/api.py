@@ -20,8 +20,9 @@ conversation while the backend runs; they are not stored. A video that is still 
 followed by `VideoTasks` (agent/local_tools.py), which this router starts and stops with the app.
 
 The Agent model is a DashScope model or a model on the local Ollama server, as the settings choose.
-A local model gets `local_registry`: the same tools without DashScope's built-in ones, plus a web
-search that sends each query to DashScope (agent/web_search.py). Its tokens cost nothing.
+A local model gets `local_registry`: the same tools without DashScope's built-in ones. Both search the
+web and read pages with the tools of agent/web_search.py, which send the work to DashScope. A local
+model's tokens cost nothing.
 """
 from __future__ import annotations
 
@@ -35,7 +36,9 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
 from decimal import Decimal
+from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import quote
 
 import anyio
 import httpx
@@ -346,6 +349,11 @@ def _cap(caps: Mapping[str, Any], key: str) -> Decimal | None:
     return Decimal(str(value))
 
 
+def _upload_url(path: Path) -> str:
+    """main.py serves the upload folder at /uploads."""
+    return '/uploads/' + quote(path.name)
+
+
 def _split_messages(messages: list[dict[str, Any]]) -> tuple[str, list[dict[str, Any]]]:
     conversation = [message for message in messages
                     if message.get('role') in ('user', 'assistant') and isinstance(message.get('content'), str)]
@@ -365,9 +373,9 @@ def _load_files(file_ids: list[str], file_store: Mapping[str, Mapping[str, Any]]
         if meta['type'] == 'image':
             media_type = mimetypes.guess_type(str(meta['path']))[0] or 'image/png'
             images.append((meta['path'].read_bytes(), media_type))
-            attachments.append(Attachment(file_id, meta['filename'], 'image'))
+            attachments.append(Attachment(file_id, meta['filename'], 'image', url=_upload_url(meta['path'])))
         elif meta['type'] == 'text':
-            attachments.append(Attachment(file_id, meta['filename'], 'document'))
+            attachments.append(Attachment(file_id, meta['filename'], 'document', url=_upload_url(meta['path'])))
         else:
             raise HTTPException(400, 'Agent 暂不支持视频附件')
     return attachments, images

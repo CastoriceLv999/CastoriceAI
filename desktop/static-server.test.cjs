@@ -9,6 +9,8 @@ test('startup assets load before backend and support media byte ranges',async()=
   const directory=fs.mkdtempSync(path.join(os.tmpdir(),'castorice-static-'));
   fs.writeFileSync(path.join(directory,'index.html'),'<main>startup</main>');
   fs.writeFileSync(path.join(directory,'启动.mp4'),'0123456789');
+  fs.mkdirSync(path.join(directory,'assets'));
+  fs.writeFileSync(path.join(directory,'assets','pdf.worker.min.mjs'),'export {}');
   const server=createFrontendServer(directory,'http://127.0.0.1:1');
   await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
   const request=(url,headers={})=>new Promise((resolve,reject)=>{
@@ -22,6 +24,8 @@ test('startup assets load before backend and support media byte ranges',async()=
     assert.equal(media.status,206);assert.equal(media.body,'2345');assert.equal(media.headers['content-range'],'bytes 2-5/10');
     assert.equal((await request('/'+encodeURIComponent('启动.mp4'),{Range:'bytes=20-30'})).status,416);
     assert.equal((await request('/%2e%2e%2fprivate.txt')).status,403);
+    // The PDF viewer's worker is a module script, which the browser runs only with a script type.
+    assert.equal((await request('/assets/pdf.worker.min.mjs')).headers['content-type'],'text/javascript; charset=utf-8');
     assert.equal((await request('/api/settings')).status,503);
   }finally{
     await new Promise(resolve=>server.close(resolve));

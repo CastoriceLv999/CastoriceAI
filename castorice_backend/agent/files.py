@@ -414,7 +414,8 @@ def file_tools(folders: Callable[[], Iterable[str]], extract: Callable[[Path, st
         allowed = await asyncio.to_thread(access, context)
         found = await asyncio.to_thread(file_to_read, args, allowed, context.lang)
         await ask(context, found, allowed, folder=False)
-        return await asyncio.to_thread(reading, found, args, context.lang)
+        result = await asyncio.to_thread(reading, found, args, context.lang)
+        return {'cite': context.cite(_source(result)), **result}
 
     def instructions(lang: str) -> str:
         """Tells the model which folders open without asking, and that other locations ask first. It
@@ -460,7 +461,7 @@ def file_tools(folders: Callable[[], Iterable[str]], extract: Callable[[Path, st
                               'once; for any other file the user is asked first. Base the answer on the text and name the '
                               'file you used.'),
                  parameters=ReadFile, handler=read_file, render=_render_reading, timeout=120.0,
-                 instructions=instructions),
+                 instructions=instructions, cites=True),
     )
 
 
@@ -613,6 +614,10 @@ def _render_reading(output: Any, arguments: Mapping[str, Any], lang: str) -> Ren
         summary = text(lang, 'files.read', name=name, total=total)
     else:
         summary = text(lang, 'files.read_part', name=name, first=output['start'] + 1, end=output['end'], total=total)
-    # The path is the source's "quote", which the page shows on hover; it also makes every read of one
-    # file a single citation.
-    return Rendered(summary, sources=(Source('document', title=name, quote=output['path']),), output=output)
+    return Rendered(summary, sources=(_source(output),), output=output)
+
+
+def _source(reading: Mapping[str, Any]) -> Source:
+    """A file read from this computer as a citation. The path is its "quote", which the page shows; it also
+    makes every read of one file a single citation."""
+    return Source('document', title=reading['name'], quote=reading['path'])

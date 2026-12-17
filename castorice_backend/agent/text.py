@@ -64,19 +64,30 @@ _TEXT = {
         'folders.none': ('用户还没有授权文件夹。list_folder 和 read_file 可以按完整路径打开文件夹和文件（只读），'
                          '会先请用户确认。需要同一文件夹中的多个文件时，先用 list_folder 查看该文件夹，确认一次即可。'
                          '只使用用户给出或工具返回的路径，不要猜测；~ 表示用户的主文件夹。'),  # to the model
-        'search.no_key': '联网搜索需要百炼 API Key，请在设置中填写',
-        'search.unreachable': '无法连接百炼联网搜索：{reason}',
-        'search.http': '百炼联网搜索返回 HTTP {status}：{reason}',
-        'search.bad_reply': '无法解析百炼联网搜索的返回',
-        'search.failed': '百炼联网搜索失败：{reason}',
+        'web.no_key': '{service}需要百炼 API Key，请在设置中填写',
+        'web.unreachable': '无法连接百炼{service}：{reason}',
+        'web.http': '百炼{service}返回 HTTP {status}：{reason}',
+        'web.bad_reply': '无法解析百炼{service}的返回',
+        'web.failed': '百炼{service}失败：{reason}',
+        'service.search': '联网搜索',
+        'service.extract': '网页读取',
         'search.no_sources': '搜索没有找到网页来源',
-        'search.prompt': ('今天是 {date}。请联网搜索：{query}\n\n根据搜索结果写一份简明摘要（不超过 500 字）：只写结果中的事实，'
-                          '保留具体的数字、日期和名称，并注明每条事实的来源网站。结果中没有的内容不要补充；'
-                          '如果来源说法不一致，请指出。'),  # to the search model
+        'search.prompt': ('今天是 {date}。请联网搜索：{query}\n\n根据搜索结果写一份摘要（不超过 600 字）：只写结果中的事实，'
+                          '保留具体的数字、日期、版本号和名称。结果中没有的内容不要补充；如果来源说法不一致，请指出。'),  # to the search model
+        'extract.prompt': '请用 web_extractor 工具读取以下网页：\n{urls}\n\n{goal}然后简要说明每个网页的主要内容，只写网页中的内容。',  # to the search model
+        'extract.goal': '需要了解：{question}\n',  # to the search model
+        'extract.not_read': '没能读取这些网页',
         'file.not_attached': '本轮没有 file_id 为 {file_id} 的{kind}附件',
         'kind.image': '图片',
         'kind.document': '文档',
         'attachments.list': '用户在本轮附加了以下文件；调用工具时用 file_id 指明文件：\n{files}',  # to the model
+        'citations.note': ('工具结果中的来源带有编号，如 c1。回答中用到某个来源的内容时，在该句末尾用方括号写上它的编号，'
+                           '例如：营收增长了 12%[c1]。用到多个来源就依次写出：[c1][c3]。只写工具结果中出现过的编号，不要编造；'
+                           '不要在回答末尾另列来源清单，应用会显示来源。'),  # to the model
+        # At the end of a tool result that cites sources, next to their ids: small models follow the note above
+        # far more often when it is repeated there (ROADMAP 6.3).
+        'citations.reminder_one': '回答中用到本结果内容的句子，在句末写上 {id}。',  # to the model
+        'citations.reminder_many': '回答中用到本结果内容的句子，在句末写上所用来源的编号：{ids}。',  # to the model
         'reason.unknown': '未知原因',
         'reason.timeout': '超过 {seconds} 秒仍未完成',
         'tool.declined': '用户拒绝了此操作。',  # to the model
@@ -149,20 +160,31 @@ _TEXT = {
                          'full path (read-only); the user is asked first. When you need several files from one '
                          'folder, list that folder first so that one approval covers them. Use only paths the user gave '
                          'or a tool returned, never guessed ones; ~ is the user\'s home folder.'),  # to the model
-        'search.no_key': 'Web search needs a DashScope (Model Studio) API key; add it in Settings',
-        'search.unreachable': 'Could not reach DashScope web search: {reason}',
-        'search.http': 'DashScope web search returned HTTP {status}: {reason}',
-        'search.bad_reply': 'Could not read the reply from DashScope web search',
-        'search.failed': 'DashScope web search failed: {reason}',
+        'web.no_key': 'DashScope {service} needs an API key (Model Studio); add it in Settings',
+        'web.unreachable': 'Could not reach DashScope {service}: {reason}',
+        'web.http': 'DashScope {service} returned HTTP {status}: {reason}',
+        'web.bad_reply': 'Could not read the reply from DashScope {service}',
+        'web.failed': 'DashScope {service} failed: {reason}',
+        'service.search': 'web search',
+        'service.extract': 'page reading',
         'search.no_sources': 'The search found no web sources',
-        'search.prompt': ('Today is {date}. Search the web for: {query}\n\nFrom the results, write a short digest '
-                          '(at most 350 words) of only the facts they contain. Keep exact numbers, dates and names, '
-                          'and name the source site for each fact. Do not add anything the results do not say; '
-                          'if sources disagree, say so.'),  # to the search model
+        'search.prompt': ('Today is {date}. Search the web for: {query}\n\nFrom the results, write a digest (at most 400 '
+                          'words) of only the facts they contain. Keep exact numbers, dates, version numbers and names. '
+                          'Do not add anything the results do not say; if sources disagree, say so.'),  # to the search model
+        'extract.prompt': ('Read these web pages with the web_extractor tool:\n{urls}\n\n{goal}Then say briefly what each '
+                           'page is about, using only what the pages say.'),  # to the search model
+        'extract.goal': 'What to find out: {question}\n',  # to the search model
+        'extract.not_read': 'The pages could not be read',
         'file.not_attached': 'No {kind} with file_id {file_id} is attached to this turn',
         'kind.image': 'image',
         'kind.document': 'document',
         'attachments.list': 'The user attached these files to this turn; pass file_id to tools to name a file:\n{files}',  # to the model
+        'citations.note': ('Sources in tool results carry ids such as c1. When a sentence of your answer uses a source, end '
+                           'the sentence with its id in square brackets, for example: Revenue grew 12% [c1]. For several '
+                           'sources write each id: [c1][c3]. Use only ids that appear in tool results and never invent '
+                           'one; do not add a list of sources at the end, the app shows them.'),  # to the model
+        'citations.reminder_one': 'End each sentence of your answer that uses this result with {id}.',  # to the model
+        'citations.reminder_many': 'End each sentence of your answer that uses this result with the ids of the sources it uses: {ids}.',  # to the model
         'reason.unknown': 'unknown reason',
         'reason.timeout': 'did not finish within {seconds} s',
         'tool.declined': 'The user declined this action.',  # to the model

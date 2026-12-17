@@ -63,7 +63,7 @@
                 <p>{{ label('保存后将从这个问题重新回答，后续对话会被替换；可以恢复改写前的对话。', 'Saving regenerates from this question and replaces later turns. You can restore the previous conversation.') }}</p>
                 <div><button type="button" @click="editingMessage = null">{{ label('取消', 'Cancel') }}</button><button type="submit" :disabled="busy || !editText.trim()">{{ label('保存并重新生成', 'Save and regenerate') }}</button></div>
               </form>
-              <MessageContent v-else-if="msg.content" :text="msg.content" />
+              <MessageContent v-else-if="msg.content" :text="msg.content" :citations="msg.citations || []" @cite="id => openCitation(msg, id)" />
               <div v-else-if="msg === streamingMsg" class="typing-indicator" role="status" :aria-label="label('正在等待回复', 'Waiting for a reply')"><i></i><i></i><i></i></div>
               <div v-if="msg.images?.length" class="message-images">
                 <button v-for="(image, i) in msg.images" :key="i" @click="openPreview(image.url)" :aria-label="image.title || label('预览图片', 'Preview image')"><img :src="image.url" :alt="image.title || ''" loading="lazy" /><span>{{ image.title }}</span></button>
@@ -86,8 +86,8 @@
               </div>
               <div v-if="msg.citations?.length" class="message-sources" :aria-label="label('来源', 'Sources')">
                 <template v-for="(citation, i) in msg.citations" :key="citation.id">
-                  <a v-if="safeLink(citation.url)" :href="citation.url" target="_blank" rel="noopener noreferrer" :title="citation.quote || citation.url">[{{ i + 1 }}] {{ citation.title || citation.url }}</a>
-                  <span v-else class="document-source" :title="citation.quote || ''">[{{ i + 1 }}] ▧ {{ citation.title }}<template v-if="citation.page"> · {{ label(`第 ${citation.page} 页`, `p. ${citation.page}`) }}</template></span>
+                  <a v-if="citationKind(citation) === 'web'" :href="citation.url" target="_blank" rel="noopener noreferrer" :title="citation.quote || citation.url">[{{ i + 1 }}] {{ citation.title || citation.url }}</a>
+                  <button v-else type="button" class="document-source" :title="citation.quote || ''" @click="openCitation(msg, citation.id)">[{{ i + 1 }}] ▧ {{ citation.title }}<template v-if="citation.page"> · {{ pageLabel(citation.page, lang) }}</template></button>
                 </template>
               </div>
             </div>
@@ -106,6 +106,7 @@
       </div>
     </div>
     <button v-if="!followLatest && messages.length" class="jump-latest" @click="jumpToLatest">↓ {{ label('回到最新', 'Jump to latest') }}</button>
+    <CitationViewer :citation="openedCitation" @close="openedCitation = null" />
     <div v-if="undoState || copyError" class="conversation-notice" role="status">
       <template v-if="undoState">{{ label('消息已删除', 'Message deleted') }} <button :disabled="busy" @click="undoDelete">{{ label('撤销', 'Undo') }}</button></template>
       <template v-else>{{ label('复制失败，请选中文字手动复制', 'Copy failed. Select the text to copy manually.') }}</template>
@@ -116,6 +117,8 @@
 <script setup>
 import { computed, inject, ref, watch, nextTick, onMounted, onBeforeUnmount } from 'vue'
 import MessageContent from './MessageContent.vue'
+import CitationViewer from './CitationViewer.vue'
+import { citationKind, numberCitations, pageLabel } from '../utils/citations.js'
 import ChartCard from './ChartCard.vue'
 import { copyText } from '../utils/clipboard.js'
 import { defaultAppearance } from '../composables/useApplicationSettings.js'
@@ -128,6 +131,14 @@ const label = (zh, en) => lang.value === 'en-US' ? en : zh
 const preview = inject('imagePreview')
 const openPreview = url => preview?.value?.open?.(url)
 const safeLink = url => /^https?:\/\//i.test(url || '')
+// A document citation opens in CitationViewer: the PDF page with the passage marked, or the passage.
+const openedCitation = ref(null)
+function openCitation(msg, id) {
+  const citation = msg.citations?.find(item => item.id === id)
+  if (!citation) return
+  if (citationKind(citation) === 'web') window.open(citation.url, '_blank', 'noopener,noreferrer')
+  else openedCitation.value = citation
+}
 const visibleMessages = computed(() => props.streamingMsg ? [...props.messages, props.streamingMsg] : props.messages)
 const editingMessage = ref(null)
 const editText = ref('')
@@ -200,7 +211,7 @@ let undoTimer
 const sameMessages = (left, right) => left.length === right.length && left.every((msg, i) => msg === right[i])
 async function copyMessage(msg) {
   try {
-    await copyText(msg.content || (msg.images || []).map(image => image.url).join('\n'))
+    await copyText(msg.content ? numberCitations(msg.content, msg.citations) : (msg.images || []).map(image => image.url).join('\n'))
     copied.value = msg
     copyError.value = false
     clearTimeout(copyTimer)
@@ -277,7 +288,8 @@ button:disabled { opacity: .35; cursor: not-allowed; }
 .message-files span { font-size: 12px; color: #c9c3d6; }
 .message-sources { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
 .message-sources a { font-size: 12px; color: #d4c1ff; }
-.document-source { font-size: 12px; color: #d4c1ff; cursor: help; }
+.document-source { font: inherit; font-size: 12px; color: #d4c1ff; background: none; border: 0; padding: 0; cursor: pointer; text-decoration: underline dotted; text-underline-offset: 3px; }
+.document-source:hover, .document-source:focus-visible { color: #efe6ff; outline: 2px solid #b7a0f7; outline-offset: 2px; border-radius: 3px; }
 .message-videos { display: grid; gap: 10px; margin-top: 12px; }
 .message-videos video { width: 100%; max-height: 360px; border-radius: 10px; background: #000; }
 .agent-steps { list-style: none; margin: 4px 0 10px; padding: 0 0 0 10px; border-left: 2px solid #b6a0e144; display: flex; flex-direction: column; gap: 4px; }

@@ -15,7 +15,7 @@ from fastapi.testclient import TestClient
 from pydantic import BaseModel
 
 from agent.api import agent_router
-from agent.engine import ModelPrice, Turn, TurnLimits
+from agent.engine import ModelPrice, Turn, TurnLimits, citation_ids, strip_citations
 from agent.events import EVENT_ADAPTER, EVENT_TYPES, encode_sse, event_schema
 from agent import events as ev
 from agent.tools import BUILTIN_TOOLS, CostEstimate, Rendered, Source, ToolRegistry, ToolSpec, default_registry
@@ -247,6 +247,56 @@ class FunctionToolTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(of(events, 'citation')), 1)
         self.assertEqual([end.citations for end in of(events, 'step.end')], [['c1'], ['c1']])
         self.assertEqual(of(events, 'citation')[0].page, 3)
+
+    async def test_a_tool_cites_sources_while_it_runs(self):
+        news = Source('web', title='News', url='https://news.example/a')
+        report = Source('document', title='report.pdf', file_id='f1', page=2, quote='Revenue grew 12%.')
+
+        async def lookup(context, args):
+            first = context.cite(news)
+            if args.order_id == 'A-7':
+                raise RuntimeError('the archive is offline')
+            return {'sources': [first, context.cite(report), context.cite(news)]}
+
+        # The first call cites the news and fails; the second cites it again and a report page.
+        fake = FakeDashScope(call('call_1', {'order_id': 'A-7'}), call('call_2', {'order_id': 'A-8'}),
+                             answer('A-8 shipped [c1][c2].'))
+        events = await collect(Turn(fake.model(), 'Two orders', tools=[order_tool(lookup, cites=True)]))
+
+        self.assertEqual(kinds(events), ['message.start', 'step.start', 'step.end', 'step.start', 'citation', 'citation',
+                                         'step.end', 'text.delta', 'usage', 'message.end'])
+        failed, done = of(events, 'step.end')
+        self.assertEqual((failed.status, failed.citations), ('failed', []))  # The model never got what it cited.
+        self.assertEqual((done.status, done.citations), ('completed', ['c1', 'c2']))
+        self.assertEqual([(item.id, item.source_type, item.url, item.page, item.quote) for item in of(events, 'citation')],
+                         [('c1', 'web', 'https://news.example/a', None, None), ('c2', 'document', None, 2, 'Revenue grew 12%.')])
+        # The model's copy of the result ends with how to cite its sources; the step shows the result as returned.
+        self.assertEqual(json.loads(outputs(fake.requests[2])[-1]['output']),
+                         {'sources': ['c1', 'c2', 'c1'], 'citation': '回答中用到本结果内容的句子，在句末写上所用来源的编号：[c1] [c2]。'})
+        self.assertEqual(done.output, {'sources': ['c1', 'c2', 'c1']})
+        # The model is told how to cite, once, because a tool on offer cites its sources.
+        self.assertEqual(fake.requests[0]['body']['instructions'].count('[c1][c3]'), 1)
+
+        fake = FakeDashScope(answer('Hi.'))
+        await collect(Turn(fake.model(), 'Hi', tools=[order_tool(lookup)], instructions='Be brief.'))
+        self.assertEqual(fake.requests[0]['body']['instructions'], 'Be brief.')
+
+    async def test_earlier_answers_lose_their_citation_ids(self):
+        fake = FakeDashScope(answer('Costs fell.'))
+        history = [{'role': 'user', 'content': 'How did revenue change?'},
+                   {'role': 'assistant', 'content': 'Revenue grew 12% [c1][c2]; costs fell[ c3 ], says [the report](c4).'}]
+        await collect(Turn(fake.model(), 'And costs?', history=history))
+        sent = json.dumps(fake.requests[0]['body']['input'], ensure_ascii=False)
+        # Each turn numbers its sources from c1, so an old id would name a source of the new turn.
+        self.assertIn('Revenue grew 12%; costs fell, says the report.', sent)
+        self.assertNotIn('c1', sent)
+
+    def test_citation_ids_in_the_forms_small_models_write(self):
+        self.assertEqual(citation_ids('Grew [c1][c12], fell [ c3 ]; see [report.pdf](c4) and [the site](https://a.example).'),
+                         ['c1', 'c12', 'c3', 'c4'])
+        # Square brackets that hold something else stay text.
+        self.assertEqual(citation_ids('Cell [C1], note [1], list [c], [c-1]'), [])
+        self.assertEqual(strip_citations('Cell [C1] grew [c2] (see [notes](c3)).'), 'Cell [C1] grew (see notes).')
 
     async def test_tool_error_goes_back_to_the_model(self):
         async def lookup(context, args):

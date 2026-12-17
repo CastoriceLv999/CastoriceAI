@@ -41,6 +41,8 @@ class Attachment:
     file_id: str
     filename: str
     kind: Literal['image', 'document']
+    url: str | None = None
+    """Where the page opens the file, such as /uploads/<stored name>; citations of it carry it."""
 
 
 class ToolContext(Protocol):
@@ -64,6 +66,11 @@ class ToolContext(Protocol):
     def charge(self, amount: Decimal) -> None:
         """Record money the tool has spent, in CNY like the prices. It counts toward the turn's cost
         and the cost caps whether or not the tool then succeeds, and replaces the tool's cost estimate."""
+
+    def cite(self, source: Source) -> str:
+        """The citation id ('c3') of a source the tool's output uses. Put it in the output next to what
+        the source says, so the model can cite it in the answer (see `ToolSpec.cites`); the step lists
+        the source as a citation once it succeeds. A source cited twice keeps its id."""
 
     async def approve(self, summary: str, *, choices: Sequence[str] = (),
                       always: Callable[[], bool | None] | None = None) -> str:
@@ -158,6 +165,9 @@ class ToolSpec:
     instructions: Callable[[str], str | None] | None = None
     """(language) -> a note added to the model's instructions when the tool is offered, read at the
     start of each turn; tools that return the same note add it once."""
+    cites: bool = False
+    """Its results give each source a citation id (`ToolContext.cite`). When such a tool is offered, the
+    model is told to put the ids in its answer, which the page shows as links to the sources."""
 
     def __post_init__(self) -> None:
         if (self.native is None) == (self.handler is None):
@@ -237,7 +247,7 @@ def _site(url: str) -> str:
 _PAGE_NUMBER = re.compile(r'\d{5,}')
 
 
-def _page_key(url: str) -> str:
+def page_key(url: str) -> str:
     """Search results sometimes list one page twice, with different junk in its query string. A path
     that holds a long number, such as an article id, names its page, so the query string is left out.
     Other links are one page only when identical: on sites such as `baijiahao.baidu.com/s?id=...` the
@@ -248,14 +258,14 @@ def _page_key(url: str) -> str:
 
 def web_sources(entries: Any) -> tuple[Source, ...]:
     """web_search lists what it read as `action.sources`: [{"type": "url", "url": ...}], sometimes with a title.
-    Links to the same page (`_page_key`) become one source, which keeps the shortest of them."""
+    Links to the same page (`page_key`) become one source, which keeps the shortest of them."""
     sources: dict[str, Source] = {}
     for entry in entries if isinstance(entries, list) else []:
         url = entry.get('url') if isinstance(entry, dict) else entry if isinstance(entry, str) else None
         if not isinstance(url, str) or not url:
             continue
         title = entry.get('title') if isinstance(entry, dict) else None
-        known = sources.get(key := _page_key(url))
+        known = sources.get(key := page_key(url))
         if known is None or len(url) < len(known.url):
             sources[key] = Source('web', title=title or (known.title if known else _site(url)), url=url)
     return tuple(sources.values())

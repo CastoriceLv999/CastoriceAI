@@ -79,7 +79,7 @@ from providers.ollama_responses import DEFAULT_OLLAMA_URL, OllamaResponsesModel
 from . import events as ev
 from .text import language, text
 from .pricing import ModelPrice, money
-from .tools import Attachment, CostEstimate, Rendered, ToolDeclined, ToolSpec
+from .tools import Attachment, CostEstimate, Rendered, Source, ToolDeclined, ToolSpec
 
 logger = logging.getLogger(__name__)
 
@@ -89,6 +89,9 @@ MAX_APPROVAL_SUMMARY = 2000
 """For the text a tool shows on its own approval card, which can name two paths."""
 CHOICES = ('always', 'session')
 """What `ToolContext.approve()` can offer besides "deny", widest first."""
+CITATION_MARK = re.compile(r'[ \t]*\[[ \t]*(c\d+)[ \t]*\]|\[([^\[\]\n]{0,200})\]\([ \t]*(c\d+)[ \t]*\)')
+"""A citation id in an answer, such as [c3]. Small models also write [ c3 ] or a link, [report.pdf](c3); the
+page shows these as chips too (castorice_vue/src/utils/citations.js)."""
 # Ollama's answer when a request does not fit the model's context window (checked with 0.40.22).
 _CONTEXT_FULL = re.compile(r'request \((\d+) tokens\) exceeds the available context size \((\d+) tokens\)')
 
@@ -166,6 +169,10 @@ class _ToolContext:
     deadline: asyncio.Timeout | None = None
     """The tool's timeout, which `approve()` stops while the user decides."""
     charged: Decimal | None = None
+    _cite: Callable[[Source], str] | None = None
+
+    def cite(self, source: Source) -> str:
+        return self._cite(source) if self._cite is not None else ''
 
     async def progress(self, progress: float | None = None, detail: str = '') -> None:
         await self._run.emit(CastoriceStepProgress(progress=progress, detail=detail))
@@ -304,6 +311,10 @@ class Turn:
         self._tool_state: dict[str, Any] = {}
         self._rendered: dict[str, Rendered] = {}
         self._citations: dict[tuple[Any, ...], str] = {}
+        self._citation_sources: dict[str, Source] = {}
+        self._step_citations: dict[str, list[str]] = {}
+        """The citation ids of each running step, in the order its tool cited them."""
+        self._sent_citations: set[str] = set()
         self._artifact_count = 0
         self._usage = _Usage()
         self._stop: TurnStopped | None = None
@@ -406,6 +417,8 @@ class Turn:
                 continue
             if note and note not in notes:
                 notes.append(note)
+        if any(spec.cites for spec in self._tools.values()):
+            notes.append(text(self._lang, 'citations.note'))
         if self._attachments:
             files = '\n'.join(f'- {item.filename} ({text(self._lang, f"kind.{item.kind}")}, file_id: {item.file_id})'
                               for item in self._attachments)
@@ -501,7 +514,8 @@ class Turn:
             context = _ToolContext(call_id, self._lang, self.message_id, self._attachments, ctx,
                                    turn_state=self._tool_state, session_state=self._session_state,
                                    _ask=lambda summary, choices, always: self._ask(
-                                       ctx, _clip(summary, MAX_APPROVAL_SUMMARY), choices=choices, always=always))
+                                       ctx, _clip(summary, MAX_APPROVAL_SUMMARY), choices=choices, always=always),
+                                   _cite=lambda source: self._cite(call_id, source))
             try:
                 try:
                     async with asyncio.timeout(seconds) as context.deadline:
@@ -526,13 +540,32 @@ class Turn:
                 if estimate is not None and context.charged is None:
                     self._usage.tool_cost += estimate.amount
                 self._rendered[call_id] = spec.rendered(output, parsed.model_dump(mode='json'), self._lang)
-                return output
+                return self._with_citation_reminder(call_id, output)
         reason = _shorten(reason)
         failures = self._failures.get(spec.name, 0) + 1
         self._failures[spec.name] = failures
         if failures >= self._limits.max_consecutive_failures:
             raise TurnStopped('tool_failed', self._failed_twice(spec.name, reason), step_id=call_id, reason=reason)
         raise ToolFailed(reason)
+
+    def _with_citation_reminder(self, call_id: str, output: Any) -> Any:
+        """What the model gets from a tool that cited sources: the result, ending with how to cite them. The
+        instructions say it once; on 2026-12-17 minicpm5:15b-a2.5b cited a file it had read in 5 of 10 turns with
+        that alone and in 10 of 10 with the reminder next to the id. The step's output, which the page shows and
+        the database keeps, stays as the tool returned it."""
+        ids = self._step_citations.get(call_id)
+        if not ids:
+            return output
+        marks = [f'[{citation_id}]' for citation_id in ids]
+        reminder = (text(self._lang, 'citations.reminder_one', id=marks[0]) if len(marks) == 1
+                    else text(self._lang, 'citations.reminder_many', ids=' '.join(marks)))
+        if isinstance(output, dict):
+            return output if 'citation' in output else {**output, 'citation': reminder}
+        if isinstance(output, (list, tuple)):
+            return {'results': list(output), 'citation': reminder}
+        if isinstance(output, str):
+            return f'{output}\n\n{reminder}'
+        return output
 
     async def _approve(self, spec: ToolSpec, ctx: RunContext[Any], call_id: str, arguments: BaseModel,
                        estimate: CostEstimate | None) -> bool:
@@ -641,6 +674,8 @@ class Turn:
         step = self._steps.pop(part.tool_call_id, None)
         if step is None:
             return
+        if part.outcome != 'success' or part.tool_call_id in self._declined:
+            self._step_citations.pop(part.tool_call_id, None)  # The model did not get what they named.
         if part.tool_call_id in self._declined:
             yield ev.StepEnd(step_id=part.tool_call_id, status='declined', summary=text(self._lang, 'step.declined'),
                              input=step.input or None)
@@ -658,17 +693,29 @@ class Turn:
                             else Rendered(text(self._lang, 'step.done'), output=part.content))
             yield from self._finish(part.tool_call_id, step, rendered)
 
+    def _cite(self, step_id: str, source: Source) -> str:
+        """The citation id of `source`, new if no step of the turn has used it, listed with the step."""
+        key = (source.source_type, source.url, source.file_id, source.page, source.quote)
+        citation_id = self._citations.get(key)
+        if citation_id is None:
+            citation_id = self._citations[key] = f'c{len(self._citations) + 1}'
+            self._citation_sources[citation_id] = source
+        cited = self._step_citations.setdefault(step_id, [])
+        if citation_id not in cited:
+            cited.append(citation_id)
+        return citation_id
+
     def _finish(self, step_id: str, step: _Step, rendered: Rendered) -> Iterator[ev._Event]:
-        citation_ids: list[str] = []
+        # The sources the tool cited while it ran (ToolContext.cite), then those its result shows.
         for source in rendered.sources:
-            key = (source.source_type, source.url, source.file_id, source.page, source.quote)
-            citation_id = self._citations.get(key)
-            if citation_id is None:
-                citation_id = self._citations[key] = f'c{len(self._citations) + 1}'
+            self._cite(step_id, source)
+        citation_ids = self._step_citations.pop(step_id, [])
+        for citation_id in citation_ids:
+            if citation_id not in self._sent_citations:
+                self._sent_citations.add(citation_id)
+                source = self._citation_sources[citation_id]
                 yield ev.Citation(id=citation_id, source_type=source.source_type, title=source.title, url=source.url,
                                   file_id=source.file_id, page=source.page, quote=source.quote)
-            if citation_id not in citation_ids:
-                citation_ids.append(citation_id)
         artifact_ids: list[str] = []
         for media in rendered.media:
             self._artifact_count += 1
@@ -751,8 +798,20 @@ def build_model(route: Mapping[str, Any]) -> DashScopeResponsesModel:
                                    base_url=route.get('base_url') or DEFAULT_BASE_URL)
 
 
+def citation_ids(answer: str) -> list[str]:
+    """The citation ids an answer uses, in order."""
+    return [match[1] or match[3] for match in CITATION_MARK.finditer(answer)]
+
+
+def strip_citations(answer: str) -> str:
+    """An answer without its citation ids. Each turn numbers its citations from c1, so an earlier answer's
+    ids would name the new turn's sources. A link keeps its text."""
+    return CITATION_MARK.sub(lambda match: match[2] or '', answer)
+
+
 def history_messages(messages: Sequence[Mapping[str, Any]]) -> list[ModelMessage]:
-    """Earlier turns as Pydantic AI messages. Only the text of user and assistant messages is kept."""
+    """Earlier turns as Pydantic AI messages. Only the text of user and assistant messages is kept, and
+    answers lose their citation ids: they named sources of their own turn."""
     result: list[ModelMessage] = []
     for message in messages:
         content = message.get('content')
@@ -761,7 +820,7 @@ def history_messages(messages: Sequence[Mapping[str, Any]]) -> list[ModelMessage
         if message.get('role') == 'user':
             result.append(ModelRequest(parts=[UserPromptPart(content)]))
         elif message.get('role') == 'assistant':
-            result.append(ModelResponse(parts=[TextPart(content)]))
+            result.append(ModelResponse(parts=[TextPart(strip_citations(content))]))
     return result
 
 

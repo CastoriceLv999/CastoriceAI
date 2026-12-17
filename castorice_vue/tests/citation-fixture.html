@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="UTF-8"><title>Citation checks — no backend, no model</title></head>
+<body style="margin:0;background:#120f1d;color:#eee;font:15px system-ui,sans-serif">
+<main id="app" style="max-width:760px;margin:24px auto"></main>
+<pre id="result" style="position:fixed;left:0;bottom:0;z-index:100001;margin:0;padding:6px 10px;background:#000c;color:#9f9">pending</pre>
+<script type="module">
+// Open at http://localhost:5173/tests/citation-fixture.html with the dev server running. An Agent answer
+// cites a PDF passage [c1] and a web page [c2]; the check clicks the PDF chip and waits until the viewer
+// has drawn page 2 and marked the passage. The PDF is made here: its Chinese line uses a font the PDF
+// does not embed, so pdf.js needs a CMap from /pdfjs/cmaps (vite.config.js). Nothing reaches the backend.
+import { createApp, h, ref } from 'vue'
+import MessageContent from '../src/components/MessageContent.vue'
+import CitationViewer from '../src/components/CitationViewer.vue'
+import '../src/style.css'
+
+const PASSAGE = '营业收入增长百分之十二'
+
+function pdfWithPages(pages) {
+  // Page content streams; a page is a list of [font, x, y, hex or literal text].
+  const fonts = '<< /F1 3 0 R /F2 4 0 R >>'
+  const objects = [
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    `<< /Type /Pages /Kids [${pages.map((_, index) => `${5 + 2 * index} 0 R`).join(' ')}] /Count ${pages.length} >>`,
+    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
+    '<< /Type /Font /Subtype /Type0 /BaseFont /STSong-Light /Encoding /UniGB-UCS2-H /DescendantFonts [<< /Type /Font /Subtype /CIDFontType0 ' +
+      '/BaseFont /STSong-Light /CIDSystemInfo << /Registry (Adobe) /Ordering (GB1) /Supplement 4 >> /FontDescriptor << /Type /FontDescriptor ' +
+      '/FontName /STSong-Light /Flags 6 /FontBBox [-25 -254 1000 880] /ItalicAngle 0 /Ascent 880 /Descent -120 /CapHeight 880 /StemV 93 >> >>] >>',
+  ]
+  for (const [index, lines] of pages.entries()) {
+    const stream = lines.map(([font, x, y, text]) => `BT /${font} 14 Tf ${x} ${y} Td ${text} Tj ET`).join('\n')
+    objects.push(`<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font ${fonts} >> /Contents ${6 + 2 * index} 0 R >>`)
+    objects.push(`<< /Length ${stream.length} >>\nstream\n${stream}\nendstream`)
+  }
+  let pdf = '%PDF-1.4\n'
+  const offsets = []
+  objects.forEach((body, index) => { offsets.push(pdf.length); pdf += `${index + 1} 0 obj\n${body}\nendobj\n` })
+  const table = pdf.length
+  pdf += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n` + offsets.map(offset => `${String(offset).padStart(10, '0')} 00000 n \n`).join('')
+  pdf += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${table}\n%%EOF\n`
+  return new TextEncoder().encode(pdf)
+}
+const ucs2 = text => '<' + Array.from(text, character => character.charCodeAt(0).toString(16).padStart(4, '0')).join('') + '>'
+const PDF = pdfWithPages([
+  [['F1', 72, 720, '(Quarterly report, page one.)']],
+  [['F1', 72, 720, '(Results)'], ['F2', 72, 680, ucs2('本季度' + PASSAGE + '，成本下降。')], ['F1', 72, 640, '(Costs fell by a third.)']],
+])
+
+const originalFetch = globalThis.fetch.bind(globalThis)
+globalThis.fetch = async (url, init) => {
+  if (String(url) === '/uploads/report.pdf') return new Response(PDF, { headers: { 'Content-Type': 'application/pdf' } })
+  if (String(url).startsWith('/api/')) throw new Error('The citation fixture calls no API')
+  return originalFetch(url, init)
+}
+
+const citations = [
+  { id: 'c1', sourceType: 'document', title: 'report.pdf', url: '/uploads/report.pdf', fileId: 'f1', page: 2, quote: PASSAGE },
+  { id: 'c2', sourceType: 'web', title: 'Battery news', url: 'https://news.example/battery', fileId: null, page: null, quote: null },
+]
+const opened = ref(null)
+createApp({
+  render: () => [
+    h(MessageContent, { text: `本季度营收增长 12% [c1]，新闻也这样说 [c2][c9]。`, citations, onCite: id => { opened.value = citations.find(item => item.id === id) } }),
+    h(CitationViewer, { citation: opened.value, onClose: () => { opened.value = null } }),
+  ],
+}).mount('#app')
+
+const result = document.querySelector('#result')
+const report = values => { result.textContent = JSON.stringify(values) }
+const chips = [...document.querySelectorAll('.citation-chip')]
+const state = { chips: chips.map(chip => [chip.tagName, chip.textContent, chip.getAttribute('href') || chip.dataset.citation]) }
+chips.find(chip => chip.dataset.citation === 'c1')?.click()
+const started = performance.now()
+const timer = setInterval(() => {
+  const dialog = document.querySelector('.citation-dialog')
+  const marks = document.querySelectorAll('.citation-mark').length
+  const status = document.querySelector('.citation-status, .citation-error')?.textContent || ''
+  const done = marks > 0 || /未能|无法|找不到/.test(status) || performance.now() - started > 20000
+  if (!done) return
+  clearInterval(timer)
+  const canvas = document.querySelector('.citation-page canvas')
+  report({ ...state, dialog: Boolean(dialog), heading: dialog?.querySelector('.citation-heading')?.textContent.trim(), marks, status,
+           canvas: canvas ? [canvas.width, canvas.height] : null, ms: Math.round(performance.now() - started) })
+}, 100)
+</script></body></html>

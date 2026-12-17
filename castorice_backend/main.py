@@ -11,7 +11,7 @@ from typing import Literal
 from agent.api import agent_router, conversations_router
 from agent.charts import CHART_TOOL
 from agent.files import file_tools
-from agent.web_search import hybrid_web_search
+from agent.web_search import hybrid_web_extract, hybrid_web_search
 from agent.local_tools import Passage, VideoTask, VideoTasks, local_tools
 from agent.pricing import chat_cost, embedding_cost, image_price, money, video_estimate, video_price
 from agent.tools import BUILTIN_TOOLS, ToolError, ToolRegistry
@@ -264,21 +264,25 @@ def ocr_image(file_path: Path):
         return ""
 
 # ==================== 文档解析 ====================
+def extract_pdf_pages(file_path: Path) -> list[tuple[int, str]]:
+    """A PDF's text page by page as (page number from 1, text), leaving out pages without text."""
+    try:
+        with pdfplumber.open(file_path) as pdf:
+            pages = [page.extract_text() for page in pdf.pages]
+    except Exception as e:
+        print(f"[pdfplumber fallback] {e}")
+        try:
+            pages = [page.extract_text() for page in PyPDF2.PdfReader(file_path).pages]
+        except Exception as e:
+            print(f"[Parse Error] .pdf: {e}")
+            return []
+    return [(number, text) for number, text in enumerate(pages, 1) if text and text.strip()]
+
 def extract_document_text(file_path: Path, ext: str):
     ext = ext.lower()
     try:
         if ext == ".pdf":
-            try:
-                text = ""
-                with pdfplumber.open(file_path) as pdf:
-                    for page in pdf.pages:
-                        t = page.extract_text()
-                        if t:
-                            text += t + "\n"
-                return text
-            except Exception as e:
-                print(f"[pdfplumber fallback] {e}")
-                return "\n".join(page.extract_text() or "" for page in PyPDF2.PdfReader(file_path).pages)
+            return "".join(text + "\n" for _, text in extract_pdf_pages(file_path))
         elif ext == ".docx":
             return "\n".join(p.text for p in Document(file_path).paragraphs if p.text.strip())
         elif ext == ".csv":
@@ -502,17 +506,16 @@ def build_rag_for_file(fid: str, spend=None):
     if fid not in file_store:
         return None
     meta = file_store[fid]
-    if meta["type"] == "image":
-        text = ocr_image(meta["path"])
-    else:
-        text = extract_document_text(meta["path"], Path(meta["filename"]).suffix)
-    chunks = splitter.split_text(text)
-    if not chunks:
+    # A PDF is split page by page: no passage spans two pages, so a citation opens the passage's page.
+    pieces = [(page, chunk) for page, text in document_sections(meta) for chunk in splitter.split_text(text)]
+    if not pieces:
         return None
+    pages, chunks = [page for page, _ in pieces], [chunk for _, chunk in pieces]
     vecs = get_embeddings(chunks, spend)
     tokens = [list(jieba.cut_for_search(c)) for c in chunks]
     bm25 = BM25Okapi(tokens)
-    rag = {"chunks": chunks, "vecs": vecs, "bm25": bm25, "fname": meta["filename"], 'embedding_signature': signature}
+    rag = {"chunks": chunks, "pages": pages, "vecs": vecs, "bm25": bm25, "fname": meta["filename"],
+           'embedding_signature': signature}
     rag_cache[fid] = rag
     rag_cache.move_to_end(fid)
     if len(rag_cache) > MAX_CACHED_FILES:
@@ -520,9 +523,18 @@ def build_rag_for_file(fid: str, spend=None):
         print(f"[自动释放内存] 移除文件: {removed[0]}")
     return rag
 
+def document_sections(meta) -> list[tuple[int | None, str]]:
+    """An uploaded file's text for the search index as (page, text); only PDFs have pages."""
+    if meta["type"] == "image":
+        return [(None, ocr_image(meta["path"]))]
+    ext = Path(meta["filename"]).suffix.lower()
+    if ext == ".pdf":
+        return extract_pdf_pages(meta["path"])
+    return [(None, extract_document_text(meta["path"], ext))]
+
 def retrieve_passages(query: str, fids: list[str], top_k: int = 4, spend=None):
-    """Hybrid retrieval: dense and BM25 rankings merged by reciprocal rank fusion (k = 60). `spend` as
-    in get_embeddings()."""
+    """Hybrid retrieval: dense and BM25 rankings merged by reciprocal rank fusion (k = 60). Each hit
+    has the PDF page of its passage, or None. `spend` as in get_embeddings()."""
     indexes = [(fid, build_rag_for_file(fid, spend)) for fid in fids if fid in file_store]
     indexes = [(fid, rag) for fid, rag in indexes if rag and rag["chunks"]]
     if not indexes:
@@ -533,6 +545,7 @@ def retrieve_passages(query: str, fids: list[str], top_k: int = 4, spend=None):
     all_results = []
     for fid, rag in indexes:
         chunks, vecs, bm25 = rag["chunks"], rag["vecs"], rag["bm25"]
+        pages = rag.get("pages") or [None] * len(chunks)
         dense = cosine_similarity(q_vec, vecs)
         sparse = bm25.get_scores(q_tokens)
         dense_order = np.argsort(-dense)
@@ -541,7 +554,7 @@ def retrieve_passages(query: str, fids: list[str], top_k: int = 4, spend=None):
         sparse_rank = {idx: r for r, idx in enumerate(sparse_order)}
         for i in range(len(chunks)):
             score = 1.0 / (k + dense_rank[i] + 1) + 1.0 / (k + sparse_rank[i] + 1)
-            all_results.append({"score": score, "fid": fid, "fname": rag["fname"], "chunk": chunks[i]})
+            all_results.append({"score": score, "fid": fid, "fname": rag["fname"], "chunk": chunks[i], "page": pages[i]})
     all_results.sort(key=lambda x: x["score"], reverse=True)
     return all_results[:top_k]
 
@@ -1179,7 +1192,8 @@ class AgentServices:
         finally:
             if costs:  # The embedding requests, also when a later one failed.
                 charge(sum(costs, Decimal(0)))
-        return [Passage(file_id=hit["fid"], filename=hit["fname"], text=hit["chunk"], score=hit["score"]) for hit in hits]
+        return [Passage(file_id=hit["fid"], filename=hit["fname"], text=hit["chunk"], score=hit["score"], page=hit.get("page"))
+                for hit in hits]
 
     async def read_text(self, file_id):
         return await asyncio.to_thread(ocr_image, file_store[file_id]["path"])
@@ -1237,11 +1251,15 @@ agent_video_tasks = VideoTasks(agent_services, agent_log)
 # "Always allow" adds the folder to the settings. The settings file itself stays unreadable.
 agent_file_tools = file_tools(lambda: configuration.value['folders'], extract_document_text, protected=(configuration.path,),
                               grant=configuration.grant_folder, max_folders=MAX_FOLDERS)
-agent_registry = ToolRegistry([*BUILTIN_TOOLS, *agent_local_tools, *agent_file_tools, CHART_TOOL])
-# A model on the local Ollama server cannot use DashScope's built-in tools; its web searches go to
-# the DashScope model chosen as 'web_search' in the settings.
-local_agent_registry = ToolRegistry([hybrid_web_search(lambda: configuration.runtime('web_search')), *agent_local_tools,
-                                     *agent_file_tools, CHART_TOOL])
+# Every Agent model searches the web and reads pages with these tools, which send the work to the
+# DashScope model chosen as 'web_search' in the settings. Unlike DashScope's built-in tools, they return
+# what they found, with citation ids, so it stays in the conversation for the later steps.
+agent_web_tools = (hybrid_web_search(lambda: configuration.runtime('web_search')),
+                   hybrid_web_extract(lambda: configuration.runtime('web_search')))
+agent_cloud_tools = tuple(tool for tool in BUILTIN_TOOLS if tool.name not in {web.name for web in agent_web_tools})
+agent_registry = ToolRegistry([*agent_web_tools, *agent_cloud_tools, *agent_local_tools, *agent_file_tools, CHART_TOOL])
+# A model on the local Ollama server cannot use DashScope's built-in tools (code, image search).
+local_agent_registry = ToolRegistry([*agent_web_tools, *agent_local_tools, *agent_file_tools, CHART_TOOL])
 # Pydantic AI loads on the first agent turn, not here.
 app.include_router(agent_router(configuration.runtime, file_store, instructions=AGENT_INSTRUCTIONS, registry=agent_registry,
                                 local_registry=local_agent_registry, log=agent_log, budget=lambda: configuration.value['budget'],

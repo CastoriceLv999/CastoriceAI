@@ -152,8 +152,12 @@ def local_tools(services: LocalServices, tasks: TaskLog | None = None, *,
         documents = attached(context, 'document')
         if not documents:
             raise ToolError(text(context.lang, 'documents.missing'))
+        urls = {item.file_id: item.url for item in documents}
         passages = await services.search_documents(args.query, [item.file_id for item in documents], args.top_k, context.charge)
-        return [{'file_id': item.file_id, 'file': item.filename, 'page': item.page, 'text': item.text} for item in passages]
+        # Each passage is a source of its own: its citation opens the file at its page, on its words.
+        return [{'cite': context.cite(Source('document', title=item.filename, url=urls.get(item.file_id), file_id=item.file_id,
+                                             page=item.page, quote=_quote(item.text))),
+                 'file_id': item.file_id, 'file': item.filename, 'page': item.page, 'text': item.text} for item in passages]
 
     async def ocr_image(context: ToolContext, args: ReadImageText) -> list[dict[str, Any]]:
         images = attached(context, 'image', args.file_id)
@@ -219,9 +223,9 @@ def local_tools(services: LocalServices, tasks: TaskLog | None = None, *,
         ToolSpec('search_documents', {'zh-CN': '正在检索文档', 'en-US': 'Searching documents'},
                  {'zh-CN': '文档检索', 'en-US': 'Document search'}, risk='local',
                  description=('Search the documents the user attached (PDF, Word, Excel, text). Returns the most relevant '
-                              'passages with their file names. Base the answer on them and name the file you used.'),
+                              'passages with their file names, PDF page numbers and citation ids. Base the answer on them.'),
                  parameters=SearchDocuments, handler=search_documents, render=_render_documents,
-                 timeout=180.0, needs_document=True),
+                 timeout=180.0, needs_document=True, cites=True),
         ToolSpec('ocr_image', {'zh-CN': '正在识别图片文字', 'en-US': 'Reading text in the image'},
                  {'zh-CN': '图片文字识别', 'en-US': 'Image text recognition'}, risk='local',
                  description=('Read the text in an attached image with local OCR (Chinese and English). Use it for '
@@ -250,10 +254,9 @@ def _quote(passage: str) -> str:
 
 
 def _render_documents(output: Any, arguments: Mapping[str, Any], lang: str) -> Rendered:
-    sources = tuple(Source('document', title=item['file'], file_id=item['file_id'], page=item.get('page'),
-                           quote=_quote(item['text'])) for item in output)
-    summary = text(lang, 'documents.found', count=len(sources)) if sources else text(lang, 'documents.none')
-    return Rendered(summary, sources=sources, output=output)
+    # The handler cited the passages; the step lists those citations.
+    summary = text(lang, 'documents.found', count=len(output)) if output else text(lang, 'documents.none')
+    return Rendered(summary, output=output)
 
 
 def _render_ocr(output: Any, arguments: Mapping[str, Any], lang: str) -> Rendered:
